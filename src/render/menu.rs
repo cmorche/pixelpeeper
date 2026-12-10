@@ -17,6 +17,7 @@ pub enum MenuAction {
     BackToMainMenu,
     ShareTo(usize),
     MoveToTrash,
+    UndoDelete,
     CloseWindow,
 }
 
@@ -118,7 +119,7 @@ pub struct ContextMenu {
     last_anchor: [f32; 2],
     last_viewport: [f32; 2],
     last_scale: f64,
-    last_state: (bool, bool, bool, usize),
+    last_state: (bool, bool, bool, usize, bool),
 }
 
 impl ContextMenu {
@@ -135,10 +136,11 @@ impl ContextMenu {
             last_anchor: [0.0, 0.0],
             last_viewport: [960.0, 640.0],
             last_scale: 1.0,
-            last_state: (false, false, false, 0),
+            last_state: (false, false, false, 0, false),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn open_at(
         &mut self,
         cursor: [f32; 2],
@@ -148,13 +150,20 @@ impl ContextMenu {
         is_slideshow: bool,
         is_zoomed_in: bool,
         clipboard_count: usize,
+        can_undo_delete: bool,
     ) {
         self.last_anchor = cursor;
         self.last_viewport = viewport;
         self.last_scale = scale_factor;
-        self.last_state = (is_fullscreen, is_slideshow, is_zoomed_in, clipboard_count);
+        self.last_state = (
+            is_fullscreen,
+            is_slideshow,
+            is_zoomed_in,
+            clipboard_count,
+            can_undo_delete,
+        );
 
-        self.entries = vec![
+        let mut entries = vec![
             MenuEntry::Item {
                 action: MenuAction::ToggleFullscreen,
                 label: "Fullscreen".into(),
@@ -227,16 +236,28 @@ impl ContextMenu {
                 checked: false,
                 danger: true,
             },
-            MenuEntry::Separator,
-            MenuEntry::Item {
-                action: MenuAction::CloseWindow,
-                label: "Close Window".into(),
-                shortcut: "Esc".into(),
-                checked: false,
-                danger: false,
-            },
         ];
 
+        if can_undo_delete {
+            entries.push(MenuEntry::Item {
+                action: MenuAction::UndoDelete,
+                label: "Undo Delete".into(),
+                shortcut: "Ctrl+Z".into(),
+                checked: false,
+                danger: false,
+            });
+        }
+
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Item {
+            action: MenuAction::CloseWindow,
+            label: "Close Window".into(),
+            shortcut: "Esc".into(),
+            checked: false,
+            danger: false,
+        });
+
+        self.entries = entries;
         self.layout(cursor, viewport, scale_factor);
     }
 
@@ -281,7 +302,7 @@ impl ContextMenu {
     }
 
     pub fn reopen_main(&mut self) {
-        let (fs, ss, zoomed, clip) = self.last_state;
+        let (fs, ss, zoomed, clip, can_undo) = self.last_state;
         self.open_at(
             self.last_anchor,
             self.last_viewport,
@@ -290,6 +311,7 @@ impl ContextMenu {
             ss,
             zoomed,
             clip,
+            can_undo,
         );
     }
 
@@ -617,4 +639,331 @@ fn blend_px(buf: &mut [u8], w: usize, x: usize, y: usize, fg: [u8; 4], cov: f32)
     buf[idx + 1] = (fg[1] as f32 * a + buf[idx + 1] as f32 * inv).round() as u8;
     buf[idx + 2] = (fg[2] as f32 * a + buf[idx + 2] as f32 * inv).round() as u8;
     buf[idx + 3] = ((a + (buf[idx + 3] as f32 / 255.0) * inv).min(1.0) * 255.0).round() as u8;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogHover {
+    None,
+    Checkbox,
+    Cancel,
+    Confirm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogOutcome {
+    None,
+    Cancelled,
+    Confirmed { dont_ask_again: bool },
+}
+
+/// Centered GPU confirmation dialog for Move to Trash with a session-wide
+/// "Don't ask again this session" checkbox.
+pub struct ConfirmDialog {
+    pub open: bool,
+    pub pos: [f32; 2],
+    pub width: u32,
+    pub height: u32,
+    pub filename: String,
+    pub dont_ask_again: bool,
+    pub hover: DialogHover,
+    pub dirty: bool,
+    checkbox_rect: [f32; 4], // local [x, y, w, h]
+    cancel_rect: [f32; 4],
+    confirm_rect: [f32; 4],
+}
+
+impl ConfirmDialog {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            pos: [0.0, 0.0],
+            width: 0,
+            height: 0,
+            filename: String::new(),
+            dont_ask_again: false,
+            hover: DialogHover::None,
+            dirty: false,
+            checkbox_rect: [0.0; 4],
+            cancel_rect: [0.0; 4],
+            confirm_rect: [0.0; 4],
+        }
+    }
+
+    pub fn open_for(&mut self, filename: String, viewport: [f32; 2], scale_factor: f64) {
+        let s = (scale_factor.clamp(1.0, 2.5)) as f32;
+        let w = (400.0 * s).min((viewport[0] - 24.0).max(260.0)).round() as u32;
+        let h = (196.0 * s).round() as u32;
+
+        self.width = w;
+        self.height = h;
+        self.pos = [
+            ((viewport[0] - w as f32) * 0.5).max(8.0),
+            ((viewport[1] - h as f32) * 0.5).max(8.0),
+        ];
+
+        let pad = 22.0 * s;
+        let wf = w as f32;
+        let hf = h as f32;
+        self.checkbox_rect = [pad, 92.0 * s, wf - pad * 2.0, 28.0 * s];
+
+        let btn_h = 36.0 * s;
+        let btn_y = hf - pad - btn_h;
+        let confirm_w = 148.0 * s;
+        let cancel_w = 100.0 * s;
+        let gap = 12.0 * s;
+        self.confirm_rect = [wf - pad - confirm_w, btn_y, confirm_w, btn_h];
+        self.cancel_rect = [wf - pad - confirm_w - gap - cancel_w, btn_y, cancel_w, btn_h];
+
+        self.filename = filename;
+        self.dont_ask_again = false;
+        self.hover = DialogHover::None;
+        self.open = true;
+        self.dirty = true;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.hover = DialogHover::None;
+        self.dirty = false;
+    }
+
+    fn hit_test(&self, cursor: [f32; 2]) -> DialogHover {
+        let lx = cursor[0] - self.pos[0];
+        let ly = cursor[1] - self.pos[1];
+        if rect_contains(self.confirm_rect, lx, ly) {
+            DialogHover::Confirm
+        } else if rect_contains(self.cancel_rect, lx, ly) {
+            DialogHover::Cancel
+        } else if rect_contains(self.checkbox_rect, lx, ly) {
+            DialogHover::Checkbox
+        } else {
+            DialogHover::None
+        }
+    }
+
+    pub fn update_hover(&mut self, cursor: [f32; 2]) -> bool {
+        if !self.open {
+            return false;
+        }
+        let h = self.hit_test(cursor);
+        if h != self.hover {
+            self.hover = h;
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn click(&mut self, cursor: [f32; 2]) -> DialogOutcome {
+        if !self.open {
+            return DialogOutcome::None;
+        }
+        match self.hit_test(cursor) {
+            DialogHover::Checkbox => {
+                self.dont_ask_again = !self.dont_ask_again;
+                self.dirty = true;
+                DialogOutcome::None
+            }
+            DialogHover::Cancel => {
+                self.close();
+                DialogOutcome::Cancelled
+            }
+            DialogHover::Confirm => {
+                let skip = self.dont_ask_again;
+                self.close();
+                DialogOutcome::Confirmed {
+                    dont_ask_again: skip,
+                }
+            }
+            DialogHover::None => {
+                // Click outside dialog cancels
+                let inside = cursor[0] >= self.pos[0]
+                    && cursor[0] <= self.pos[0] + self.width as f32
+                    && cursor[1] >= self.pos[1]
+                    && cursor[1] <= self.pos[1] + self.height as f32;
+                if !inside {
+                    self.close();
+                    DialogOutcome::Cancelled
+                } else {
+                    DialogOutcome::None
+                }
+            }
+        }
+    }
+
+    pub fn rasterize(&mut self, scale_factor: f64) -> Vec<u8> {
+        self.dirty = false;
+        let w = self.width.max(1) as usize;
+        let h = self.height.max(1) as usize;
+        let mut buf = vec![0u8; w * h * 4];
+
+        let bg = [15u8, 23, 36, 250];
+        let border = [48u8, 78, 106, 255];
+        let mint = [62u8, 243, 194, 255];
+        let danger_bg = [185u8, 38, 66, 255];
+        let danger_hover = [225u8, 52, 84, 255];
+        let cancel_bg = [26u8, 42, 60, 255];
+        let cancel_hover = [38u8, 60, 84, 255];
+        let title_fg = [240u8, 246, 252, 255];
+        let muted_fg = [152u8, 178, 202, 255];
+        let s = (scale_factor.clamp(1.0, 2.5)) as f32;
+
+        fill_rounded_rect(&mut buf, w, h, [0.0, 0.0, w as f32, h as f32], 10.0 * s, bg, Some(border));
+
+        // Checkbox box
+        let cb_size = 18.0 * s;
+        let cb_x = self.checkbox_rect[0];
+        let cb_y = self.checkbox_rect[1] + (self.checkbox_rect[3] - cb_size) * 0.5;
+        let cb_fill = if self.dont_ask_again {
+            mint
+        } else if self.hover == DialogHover::Checkbox {
+            [28, 48, 68, 255]
+        } else {
+            [11, 18, 30, 255]
+        };
+        let cb_border = if self.dont_ask_again || self.hover == DialogHover::Checkbox {
+            mint
+        } else {
+            border
+        };
+        fill_rounded_rect(&mut buf, w, h, [cb_x, cb_y, cb_size, cb_size], 4.0 * s, cb_fill, Some(cb_border));
+
+        // Buttons
+        let c_fill = if self.hover == DialogHover::Cancel {
+            cancel_hover
+        } else {
+            cancel_bg
+        };
+        fill_rounded_rect(&mut buf, w, h, self.cancel_rect, 6.0 * s, c_fill, Some(border));
+
+        let d_fill = if self.hover == DialogHover::Confirm {
+            danger_hover
+        } else {
+            danger_bg
+        };
+        fill_rounded_rect(&mut buf, w, h, self.confirm_rect, 6.0 * s, d_fill, None);
+
+        if let Some(f) = load_system_font() {
+            let pad = 22.0 * s;
+            let title_scale = PxScale::from(21.0 * s);
+            let body_scale = PxScale::from(16.5 * s);
+            let btn_scale = PxScale::from(16.5 * s);
+
+            draw_ttf_text(&mut buf, w, h, f, title_scale, pad, 40.0 * s, "Move to Trash?", title_fg);
+
+            // Truncate very long filenames cleanly
+            let max_name_w = w as f32 - pad * 2.0;
+            let mut disp_name = self.filename.clone();
+            while disp_name.len() > 8 && measure_text(f, body_scale, &disp_name) > max_name_w {
+                disp_name.pop();
+            }
+            if disp_name.len() < self.filename.len() {
+                disp_name.push('…');
+            }
+            draw_ttf_text(&mut buf, w, h, f, body_scale, pad, 70.0 * s, &disp_name, muted_fg);
+
+            // Checkbox label
+            let sf = f.as_scaled(body_scale);
+            let cb_mid = self.checkbox_rect[1] + self.checkbox_rect[3] * 0.5;
+            let cb_base = cb_mid + (sf.ascent() + sf.descent()) * 0.5 - 0.5;
+            draw_ttf_text(
+                &mut buf,
+                w,
+                h,
+                f,
+                body_scale,
+                cb_x + cb_size + 10.0 * s,
+                cb_base,
+                "Don't ask again this session",
+                title_fg,
+            );
+
+            // Checkmark inside box
+            if self.dont_ask_again {
+                let ck_w = measure_text(f, body_scale, "✓");
+                draw_ttf_text(
+                    &mut buf,
+                    w,
+                    h,
+                    f,
+                    body_scale,
+                    cb_x + (cb_size - ck_w) * 0.5,
+                    cb_base,
+                    "✓",
+                    [9, 14, 20, 255],
+                );
+            }
+
+            // Button labels centered
+            let bsf = f.as_scaled(btn_scale);
+            let draw_centered = |buf: &mut [u8], rect: [f32; 4], label: &str| {
+                let lw = measure_text(f, btn_scale, label);
+                let x = rect[0] + (rect[2] - lw) * 0.5;
+                let y = rect[1] + rect[3] * 0.5 + (bsf.ascent() + bsf.descent()) * 0.5 - 0.5;
+                draw_ttf_text(buf, w, h, f, btn_scale, x, y, label, title_fg);
+            };
+            draw_centered(&mut buf, self.cancel_rect, "Cancel");
+            draw_centered(&mut buf, self.confirm_rect, "Move to Trash");
+        }
+
+        buf
+    }
+}
+
+fn rect_contains(r: [f32; 4], x: f32, y: f32) -> bool {
+    x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
+}
+
+fn fill_rounded_rect(
+    buf: &mut [u8],
+    buf_w: usize,
+    buf_h: usize,
+    rect: [f32; 4],
+    radius: f32,
+    fill: [u8; 4],
+    border: Option<[u8; 4]>,
+) {
+    let x0 = rect[0].max(0.0) as usize;
+    let y0 = rect[1].max(0.0) as usize;
+    let x1 = ((rect[0] + rect[2]).ceil() as usize).min(buf_w);
+    let y1 = ((rect[1] + rect[3]).ceil() as usize).min(buf_h);
+    let r = radius.round() as i32;
+    let rw = (x1.saturating_sub(x0)) as i32;
+    let rh = (y1.saturating_sub(y0)) as i32;
+
+    for y in y0..y1 {
+        let ly = (y - y0) as i32;
+        for x in x0..x1 {
+            let lx = (x - x0) as i32;
+            let dx = if lx < r {
+                r - lx
+            } else if lx >= rw - r {
+                lx - (rw - r - 1)
+            } else {
+                0
+            };
+            let dy = if ly < r {
+                r - ly
+            } else if ly >= rh - r {
+                ly - (rh - r - 1)
+            } else {
+                0
+            };
+            let d2 = dx * dx + dy * dy;
+            if d2 > r * r {
+                continue;
+            }
+            let is_edge = lx == 0
+                || ly == 0
+                || lx + 1 == rw
+                || ly + 1 == rh
+                || d2 >= (r - 1) * (r - 1);
+            let px = if is_edge {
+                border.unwrap_or(fill)
+            } else {
+                fill
+            };
+            put_px(buf, buf_w, x, y, px);
+        }
+    }
 }

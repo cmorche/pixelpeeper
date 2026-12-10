@@ -9,9 +9,11 @@ use crate::image::scaler::resize_lanczos3;
 use crate::input::ViewState;
 use crate::input::swipe::{SwipeAction, SwipeRecognizer};
 use crate::platform::clipboard::StackingClipboard;
-use crate::platform::filemanager::{move_to_trash, reveal_in_file_manager};
+use crate::platform::filemanager::{
+    DeletedRecord, move_to_trash, restore_from_trash, reveal_in_file_manager,
+};
 use crate::platform::share::{ShareMode, ShareTarget, discover_share_targets, launch_share_target};
-use crate::render::menu::{ContextMenu, MenuAction};
+use crate::render::menu::{ConfirmDialog, ContextMenu, DialogOutcome, MenuAction};
 use crate::render::{GpuContext, ShaderUniforms, compute_window_fit_physical};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -57,6 +59,7 @@ struct ViewerWindow {
     next_frame_at: Option<Instant>,
     slideshow_next_at: Option<Instant>,
     context_menu: ContextMenu,
+    confirm_dialog: ConfirmDialog,
     view: ViewState,
     swipe: SwipeRecognizer,
     focused: bool,
@@ -155,7 +158,15 @@ impl ViewerWindow {
     }
 
     fn sync_menu_texture(&mut self, gpu_ctx: &GpuContext) {
-        if self.context_menu.open && self.context_menu.dirty {
+        if self.confirm_dialog.open && self.confirm_dialog.dirty {
+            let rgba = self.confirm_dialog.rasterize(self.window.scale_factor());
+            self.gpu.menu_texture = gpu_ctx.upload_rgba_texture(
+                self.confirm_dialog.width,
+                self.confirm_dialog.height,
+                &rgba,
+            );
+            self.rebuild_bind_group(gpu_ctx);
+        } else if self.context_menu.open && self.context_menu.dirty {
             let rgba = self.context_menu.rasterize(self.window.scale_factor());
             self.gpu.menu_texture =
                 gpu_ctx.upload_rgba_texture(self.context_menu.width, self.context_menu.height, &rgba);
@@ -275,7 +286,14 @@ impl ViewerWindow {
             return;
         };
 
-        let menu_rect = if self.context_menu.open {
+        let menu_rect = if self.confirm_dialog.open {
+            [
+                self.confirm_dialog.pos[0],
+                self.confirm_dialog.pos[1],
+                self.confirm_dialog.width as f32,
+                self.confirm_dialog.height as f32,
+            ]
+        } else if self.context_menu.open {
             [
                 self.context_menu.pos[0],
                 self.context_menu.pos[1],
@@ -364,6 +382,8 @@ pub struct PixelPeeperApp {
     cache: Arc<GlobalImageCache>,
     clipboard: StackingClipboard,
     share_targets: Vec<ShareTarget>,
+    skip_delete_confirm: bool,
+    undo_stack: Vec<DeletedRecord>,
 }
 
 impl PixelPeeperApp {
@@ -395,6 +415,8 @@ impl PixelPeeperApp {
             clipboard: StackingClipboard::new(),
             windows: HashMap::new(),
             share_targets: discover_share_targets(),
+            skip_delete_confirm: false,
+            undo_stack: Vec::new(),
         };
 
         let res = event_loop
@@ -532,6 +554,7 @@ impl PixelPeeperApp {
             next_frame_at: None,
             slideshow_next_at: None,
             context_menu: ContextMenu::new(),
+            confirm_dialog: ConfirmDialog::new(),
             view: ViewState::new(),
             swipe: SwipeRecognizer::new(self.config.swipe_threshold_px),
             focused: true,
@@ -818,47 +841,82 @@ impl PixelPeeperApp {
                 }
             }
             MenuAction::MoveToTrash => {
-                let path_opt = self.windows.get(&win_id).map(|w| w.current_path().clone());
-                if let Some(path) = path_opt {
-                    match move_to_trash(&path) {
-                        Ok(()) => {
-                            let should_close = if let Some(win) = self.windows.get_mut(&win_id) {
-                                win.folder.files.remove(win.folder.current_index);
-                                if win.folder.files.is_empty() {
-                                    true
-                                } else {
-                                    if win.folder.current_index >= win.folder.files.len() {
-                                        win.folder.current_index = 0;
-                                    }
-                                    win.status_flash = Some((
-                                        "Moved to Trash".to_string(),
-                                        Instant::now() + Duration::from_millis(1400),
-                                    ));
-                                    false
+                if self.skip_delete_confirm {
+                    self.perform_trash(event_loop, win_id);
+                } else if let Some(win) = self.windows.get_mut(&win_id) {
+                    let fname = win
+                        .current_path()
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("this image")
+                        .to_string();
+                    let vp = win.viewport_f32();
+                    let scale = win.window.scale_factor();
+                    win.context_menu.close();
+                    win.confirm_dialog.open_for(fname, vp, scale);
+                    win.window.request_redraw();
+                }
+            }
+            MenuAction::UndoDelete => {
+                let Some(record) = self.undo_stack.pop() else {
+                    if let Some(win) = self.windows.get_mut(&win_id) {
+                        win.status_flash = Some((
+                            "Nothing to undo".to_string(),
+                            Instant::now() + Duration::from_millis(1200),
+                        ));
+                        win.update_title(self.clipboard.len());
+                    }
+                    return;
+                };
+                match restore_from_trash(&record) {
+                    Ok(()) => {
+                        let name = record
+                            .original_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                            .to_string();
+                        let mut reload = false;
+                        if let Some(win) = self.windows.get_mut(&win_id) {
+                            let same_dir = win
+                                .current_path()
+                                .parent()
+                                .map(|p| Some(p) == record.original_path.parent())
+                                .unwrap_or(false);
+                            if same_dir {
+                                if !win.folder.files.contains(&record.original_path) {
+                                    let pos = record.original_index.min(win.folder.files.len());
+                                    win.folder.files.insert(pos, record.original_path.clone());
+                                    win.folder.current_index = pos;
+                                } else if let Some(pos) = win
+                                    .folder
+                                    .files
+                                    .iter()
+                                    .position(|p| *p == record.original_path)
+                                {
+                                    win.folder.current_index = pos;
                                 }
-                            } else {
-                                false
-                            };
-                            if should_close {
-                                self.windows.remove(&win_id);
-                                self.sync_cache_pins();
-                                if self.windows.is_empty() {
-                                    self.gpu = None;
-                                    event_loop.exit();
-                                }
-                            } else {
-                                self.load_and_precache(win_id);
+                                reload = true;
                             }
+                            win.status_flash = Some((
+                                format!("Restored {name}"),
+                                Instant::now() + Duration::from_millis(1800),
+                            ));
+                            win.update_title(self.clipboard.len());
                         }
-                        Err(e) => {
-                            log::warn!("{e}");
-                            if let Some(win) = self.windows.get_mut(&win_id) {
-                                win.status_flash = Some((
-                                    "Trash failed".to_string(),
-                                    Instant::now() + Duration::from_millis(1500),
-                                ));
-                                win.update_title(self.clipboard.len());
-                            }
+                        if reload {
+                            self.load_and_precache(win_id);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("Undo delete failed: {e}");
+                        self.undo_stack.push(record);
+                        if let Some(win) = self.windows.get_mut(&win_id) {
+                            win.status_flash = Some((
+                                "Undo restore failed".to_string(),
+                                Instant::now() + Duration::from_millis(1600),
+                            ));
+                            win.update_title(self.clipboard.len());
                         }
                     }
                 }
@@ -869,6 +927,59 @@ impl PixelPeeperApp {
                 if self.windows.is_empty() {
                     self.gpu = None;
                     event_loop.exit();
+                }
+            }
+        }
+    }
+
+    fn perform_trash(&mut self, event_loop: &ActiveEventLoop, win_id: WindowId) {
+        let info = self
+            .windows
+            .get(&win_id)
+            .map(|w| (w.current_path().clone(), w.folder.current_index));
+        let Some((path, orig_idx)) = info else {
+            return;
+        };
+
+        match move_to_trash(&path, orig_idx) {
+            Ok(record) => {
+                self.undo_stack.push(record);
+                let should_close = if let Some(win) = self.windows.get_mut(&win_id) {
+                    win.folder.files.remove(win.folder.current_index);
+                    if win.folder.files.is_empty() {
+                        true
+                    } else {
+                        if win.folder.current_index >= win.folder.files.len() {
+                            win.folder.current_index = 0;
+                        }
+                        win.status_flash = Some((
+                            "Moved to Trash (Ctrl+Z to undo)".to_string(),
+                            Instant::now() + Duration::from_millis(2000),
+                        ));
+                        false
+                    }
+                } else {
+                    false
+                };
+                if should_close {
+                    self.windows.remove(&win_id);
+                    self.sync_cache_pins();
+                    if self.windows.is_empty() {
+                        self.gpu = None;
+                        event_loop.exit();
+                    }
+                } else {
+                    self.load_and_precache(win_id);
+                }
+            }
+            Err(e) => {
+                log::warn!("{e}");
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    win.status_flash = Some((
+                        "Trash failed".to_string(),
+                        Instant::now() + Duration::from_millis(1500),
+                    ));
+                    win.update_title(self.clipboard.len());
                 }
             }
         }
@@ -997,6 +1108,39 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                     .map(|w| w.view.modifiers.shift_key())
                     .unwrap_or(false);
 
+                // If delete confirmation modal is open, handle Enter / Esc exclusively
+                let dialog_open = self
+                    .windows
+                    .get(&window_id)
+                    .map(|w| w.confirm_dialog.open)
+                    .unwrap_or(false);
+                if dialog_open {
+                    match event.logical_key.as_ref() {
+                        Key::Named(NamedKey::Escape) => {
+                            if let Some(win) = self.windows.get_mut(&window_id) {
+                                win.confirm_dialog.close();
+                                win.window.request_redraw();
+                            }
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            let skip = if let Some(win) = self.windows.get_mut(&window_id) {
+                                let s = win.confirm_dialog.dont_ask_again;
+                                win.confirm_dialog.close();
+                                win.window.request_redraw();
+                                s
+                            } else {
+                                false
+                            };
+                            if skip {
+                                self.skip_delete_confirm = true;
+                            }
+                            self.perform_trash(event_loop, window_id);
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) => {
                         let closed_menu = if let Some(win) = self.windows.get_mut(&window_id) {
@@ -1013,6 +1157,9 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                         if !closed_menu {
                             self.execute_menu_action(event_loop, window_id, MenuAction::CloseWindow);
                         }
+                    }
+                    Key::Character("z") | Key::Character("Z") if ctrl => {
+                        self.execute_menu_action(event_loop, window_id, MenuAction::UndoDelete);
                     }
                     Key::Named(NamedKey::F11) => {
                         self.execute_menu_action(
@@ -1076,6 +1223,13 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                     let pos = [position.x as f32, position.y as f32];
                     win.view.cursor_pos = pos;
 
+                    if win.confirm_dialog.open {
+                        if win.confirm_dialog.update_hover(pos) {
+                            win.window.request_redraw();
+                        }
+                        return;
+                    }
+
                     if win.context_menu.open {
                         if win.context_menu.update_hover(pos) {
                             win.window.request_redraw();
@@ -1117,6 +1271,9 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                 ..
             } => {
                 if let Some(win) = self.windows.get_mut(&window_id) {
+                    if win.confirm_dialog.open {
+                        return;
+                    }
                     let vp = win.viewport_f32();
                     let scale = win.window.scale_factor();
                     let is_fs = win.window.fullscreen().is_some();
@@ -1130,6 +1287,7 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                         is_ss,
                         is_zoomed,
                         self.clipboard.len(),
+                        !self.undo_stack.is_empty(),
                     );
                     win.view.press_origin = None;
                     win.view.dragged = false;
@@ -1144,9 +1302,18 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
             } => {
                 let mut click_step: isize = 0;
                 let mut menu_action: Option<MenuAction> = None;
+                let mut dialog_outcome = DialogOutcome::None;
 
                 if let Some(win) = self.windows.get_mut(&window_id) {
-                    if win.context_menu.open {
+                    if win.confirm_dialog.open {
+                        if state == ElementState::Pressed {
+                            dialog_outcome = win.confirm_dialog.click(win.view.cursor_pos);
+                            win.window.request_redraw();
+                        }
+                        win.view.press_origin = None;
+                        win.view.last_drag_pos = None;
+                        win.view.dragged = false;
+                    } else if win.context_menu.open {
                         if state == ElementState::Pressed {
                             if win.context_menu.contains(win.view.cursor_pos) {
                                 menu_action = win.context_menu.click(win.view.cursor_pos);
@@ -1181,6 +1348,15 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                             }
                         }
                     }
+                }
+                match dialog_outcome {
+                    DialogOutcome::Confirmed { dont_ask_again } => {
+                        if dont_ask_again {
+                            self.skip_delete_confirm = true;
+                        }
+                        self.perform_trash(event_loop, window_id);
+                    }
+                    DialogOutcome::Cancelled | DialogOutcome::None => {}
                 }
                 if let Some(action) = menu_action {
                     self.execute_menu_action(event_loop, window_id, action);
