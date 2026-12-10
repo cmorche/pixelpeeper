@@ -7,5 +7,5 @@ Exec=pixelpeeper %F
 Icon=pixelpeeper
 Terminal=false
 Categories=Graphics;Viewer;2DGraphics;
-MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;image/tiff;image/x-icon;image/qoi;
+MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;image/tiff;image/x-icon;image/qoi;image/avif;image/jxl;image/svg+xml;
 StartupNotify=false

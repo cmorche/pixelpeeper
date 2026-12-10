@@ -1,6 +1,6 @@
 [package]
 name = "pixelpeeper"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Fast, low-memory, hardware-accelerated image viewer for Fedora/Wayland"
 
@@ -30,6 +30,9 @@ crossbeam-channel = "0.5"
 percent-encoding = "2"
 dirs = "6"
 ab_glyph = "0.2"
+jxl-oxide = "0.12"
+resvg = "0.45"
+oxideav-avif = "0.0.18"
 log = "0.4"
 env_logger = "0.11"
 

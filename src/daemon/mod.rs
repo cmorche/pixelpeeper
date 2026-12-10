@@ -58,6 +58,7 @@ struct ViewerWindow {
     frame_index: usize,
     next_frame_at: Option<Instant>,
     slideshow_next_at: Option<Instant>,
+    lanczos_settle_at: Option<Instant>,
     context_menu: ContextMenu,
     confirm_dialog: ConfirmDialog,
     view: ViewState,
@@ -554,6 +555,7 @@ impl PixelPeeperApp {
             frame_index: 0,
             next_frame_at: None,
             slideshow_next_at: None,
+            lanczos_settle_at: None,
             context_menu: ContextMenu::new(),
             confirm_dialog: ConfirmDialog::new(),
             view: ViewState::new(),
@@ -1082,7 +1084,8 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                     let vp = win.viewport_f32();
                     let img_sz = win.image_size_f32();
                     win.view.update_fit_zoom(vp, img_sz);
-                    win.upload_current_frame(gpu_ctx, win.view.zoom >= 0.99);
+                    // Debounce CPU Lanczos3 by 80 ms so manual window border drags stay at 120 fps
+                    win.lanczos_settle_at = Some(Instant::now() + Duration::from_millis(80));
                     win.update_title(self.clipboard.len());
                     win.window.request_redraw();
                 }
@@ -1495,6 +1498,22 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                     earliest_wake = Some(match earliest_wake {
                         Some(e) => e.min(*until),
                         None => *until,
+                    });
+                }
+            }
+
+            // Snap to crisp SIMD Lanczos3 texture 80 ms after manual window resize settles
+            if let Some(settle_at) = win.lanczos_settle_at {
+                if now >= settle_at {
+                    win.lanczos_settle_at = None;
+                    if let Some(gpu_ctx) = &self.gpu {
+                        win.upload_current_frame(gpu_ctx, win.view.zoom >= 0.99);
+                    }
+                    win.window.request_redraw();
+                } else {
+                    earliest_wake = Some(match earliest_wake {
+                        Some(e) => e.min(settle_at),
+                        None => settle_at,
                     });
                 }
             }
