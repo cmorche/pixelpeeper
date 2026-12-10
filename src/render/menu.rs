@@ -1,4 +1,7 @@
 use crate::platform::share::{ShareMode, ShareTarget};
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 /// Actions selectable from the right-click context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,8 +32,79 @@ enum MenuEntry {
     Separator,
 }
 
-/// Self-contained, zero-dependency dark `16bit.io`-themed context menu rendered
-/// into a crisp RGBA8 bitmap and composited on the GPU.
+static SYSTEM_FONT: OnceLock<Option<FontVec>> = OnceLock::new();
+
+fn load_system_font() -> Option<&'static FontVec> {
+    SYSTEM_FONT
+        .get_or_init(|| {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+
+            #[cfg(target_os = "linux")]
+            {
+                if let Ok(out) = std::process::Command::new("fc-match")
+                    .args(["--format=%{file}", "sans-serif"])
+                    .output()
+                {
+                    if out.status.success() {
+                        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !p.is_empty() {
+                            candidates.push(PathBuf::from(p));
+                        }
+                    }
+                }
+                for p in [
+                    "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
+                    "/usr/share/fonts/inter/Inter-Regular.otf",
+                    "/usr/share/fonts/inter/Inter-Regular.ttf",
+                    "/usr/share/fonts/cantarell/Cantarell-Regular.otf",
+                    "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+                ] {
+                    candidates.push(PathBuf::from(p));
+                }
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                for p in [
+                    r"C:\Windows\Fonts\segoeui.ttf",
+                    r"C:\Windows\Fonts\arial.ttf",
+                ] {
+                    candidates.push(PathBuf::from(p));
+                }
+            }
+
+            for path in candidates {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Ok(font) = FontVec::try_from_vec(bytes) {
+                        log::debug!("Loaded context menu system font: {}", path.display());
+                        return Some(font);
+                    }
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+fn measure_text(font: &FontVec, scale: PxScale, text: &str) -> f32 {
+    let sf = font.as_scaled(scale);
+    let mut width = 0.0f32;
+    let mut prev = None;
+    for ch in text.chars() {
+        let gid = font.glyph_id(ch);
+        if let Some(p) = prev {
+            width += sf.kern(p, gid);
+        }
+        width += sf.h_advance(gid);
+        prev = Some(gid);
+    }
+    width
+}
+
+/// Self-contained, dark `16bit.io`-themed context menu rendered with the OS's
+/// native sans-serif TrueType font (Noto Sans / Segoe UI) and composited on the GPU.
 pub struct ContextMenu {
     pub open: bool,
     /// Top-left anchor in physical viewport pixels.
@@ -39,7 +113,7 @@ pub struct ContextMenu {
     pub height: u32,
     pub hovered: Option<usize>,
     entries: Vec<MenuEntry>,
-    row_rects: Vec<(u32, u32)>, // (y_start, y_end) in local menu pixels
+    row_rects: Vec<(u32, u32)>,
     pub dirty: bool,
     last_anchor: [f32; 2],
     last_viewport: [f32; 2],
@@ -108,7 +182,7 @@ impl ContextMenu {
             },
             MenuEntry::Item {
                 action: MenuAction::RotateCW,
-                label: "Rotate 90 CW".into(),
+                label: "Rotate 90° CW".into(),
                 shortcut: "R".into(),
                 checked: false,
                 danger: false,
@@ -128,7 +202,7 @@ impl ContextMenu {
             MenuEntry::Item {
                 action: MenuAction::ClearStack,
                 label: "Clear Clipboard Stack".into(),
-                shortcut: "Ctrl+Sh+C".into(),
+                shortcut: "Ctrl+Shift+C".into(),
                 checked: false,
                 danger: false,
             },
@@ -142,7 +216,7 @@ impl ContextMenu {
             MenuEntry::Item {
                 action: MenuAction::OpenShareMenu,
                 label: "Share To".into(),
-                shortcut: ">".into(),
+                shortcut: "›".into(),
                 checked: false,
                 danger: false,
             },
@@ -170,7 +244,7 @@ impl ContextMenu {
         let mut entries = vec![
             MenuEntry::Item {
                 action: MenuAction::BackToMainMenu,
-                label: "< Back".into(),
+                label: "‹ Back".into(),
                 shortcut: "".into(),
                 checked: false,
                 danger: false,
@@ -190,7 +264,7 @@ impl ContextMenu {
             for (idx, t) in targets.iter().enumerate() {
                 let hint = match t.mode {
                     ShareMode::DirectFile => "Send",
-                    ShareMode::CopyAndFocus => "Copy+Open",
+                    ShareMode::CopyAndFocus => "Copy + Open",
                 };
                 entries.push(MenuEntry::Item {
                     action: MenuAction::ShareTo(idx),
@@ -221,9 +295,34 @@ impl ContextMenu {
 
     fn layout(&mut self, cursor: [f32; 2], viewport: [f32; 2], scale_factor: f64) {
         let s = (scale_factor.clamp(1.0, 2.5)) as f32;
-        let width = (272.0 * s).round() as u32;
-        let pad_y = (6.0 * s).round() as u32;
-        let row_h = (28.0 * s).round() as u32;
+        let font_px = 13.5 * s;
+        let sc_px = 12.0 * s;
+        let pad_left = 22.0 * s;
+        let pad_right = 14.0 * s;
+        let min_gap = 26.0 * s;
+
+        let mut max_row_w = 180.0 * s;
+        if let Some(font) = load_system_font() {
+            let label_scale = PxScale::from(font_px);
+            let sc_scale = PxScale::from(sc_px);
+            for entry in &self.entries {
+                if let MenuEntry::Item { label, shortcut, .. } = entry {
+                    let lw = measure_text(font, label_scale, label);
+                    let sw = if shortcut.is_empty() {
+                        0.0
+                    } else {
+                        measure_text(font, sc_scale, shortcut) + min_gap
+                    };
+                    max_row_w = max_row_w.max(pad_left + lw + sw + pad_right);
+                }
+            }
+        } else {
+            max_row_w = 260.0 * s;
+        }
+
+        let width = (max_row_w.ceil() as u32).min((viewport[0] - 12.0).max(120.0) as u32);
+        let pad_y = (5.0 * s).round() as u32;
+        let row_h = (25.0 * s).round() as u32;
         let sep_h = (9.0 * s).round() as u32;
 
         self.row_rects.clear();
@@ -242,7 +341,6 @@ impl ContextMenu {
         }
         let height = y + pad_y;
 
-        // Clamp inside viewport bounds so the menu never clips off-screen
         let max_x = (viewport[0] - width as f32 - 6.0).max(4.0);
         let max_y = (viewport[1] - height as f32 - 6.0).max(4.0);
         self.pos = [cursor[0].clamp(4.0, max_x), cursor[1].clamp(4.0, max_y)];
@@ -313,7 +411,7 @@ impl ContextMenu {
         None
     }
 
-    /// Rasterizes the menu into an RGBA8 buffer (`self.width × self.height`).
+    /// Rasterizes the menu into an anti-aliased RGBA8 buffer (`self.width × self.height`).
     pub fn rasterize(&mut self, scale_factor: f64) -> Vec<u8> {
         self.dirty = false;
         let w = self.width.max(1) as usize;
@@ -325,12 +423,14 @@ impl ContextMenu {
         let hover_bg = [26u8, 47, 68, 255]; // #1a2f44
         let mint = [62u8, 243, 194, 255]; // #3ef3c2
         let text_fg = [232u8, 241, 248, 255];
-        let shortcut_fg = [122u8, 152, 178, 255];
+        let shortcut_fg = [126u8, 156, 182, 255];
         let danger_fg = [251u8, 113, 133, 255]; // #fb7185
         let sep_fg = [34u8, 54, 74, 255];
 
-        // Fill rounded panel background + 1px border
-        let r = 6i32;
+        let s = (scale_factor.clamp(1.0, 2.5)) as f32;
+        let r = (7.0 * s).round() as i32;
+
+        // Fill rounded panel background + crisp 1px border
         for y in 0..h {
             for x in 0..w {
                 let dx = if (x as i32) < r {
@@ -356,16 +456,15 @@ impl ContextMenu {
                     || x + 1 == w
                     || y + 1 == h
                     || dist_sq >= (r - 1) * (r - 1);
-                let px = if is_edge { border } else { bg };
-                put_px(&mut buf, w, x, y, px);
+                put_px(&mut buf, w, x, y, if is_edge { border } else { bg });
             }
         }
 
-        let font_scale = (scale_factor.round() as usize).clamp(1, 3) + 1; // 2x at 100%, 3x at 150-200%
-        let glyph_w = 5 * font_scale;
-        let glyph_h = 7 * font_scale;
-        let step_x = 6 * font_scale;
-        let pad_x = (14.0 * scale_factor.clamp(1.0, 2.5)) as usize;
+        let font = load_system_font();
+        let label_scale = PxScale::from(13.5 * s);
+        let sc_scale = PxScale::from(12.0 * s);
+        let pad_left = 22.0 * s;
+        let pad_right = 14.0 * s;
 
         for (i, entry) in self.entries.iter().enumerate() {
             let (y0, y1) = self.row_rects[i];
@@ -386,34 +485,35 @@ impl ContextMenu {
                     danger,
                     ..
                 } => {
-                    let is_hovered = self.hovered == Some(i);
-                    if is_hovered {
+                    if self.hovered == Some(i) {
                         for y in y0..y1.min(h.saturating_sub(1)) {
                             for x in 4..(w.saturating_sub(4)) {
                                 put_px(&mut buf, w, x, y, hover_bg);
                             }
                             for x in 4..7.min(w) {
-                                put_px(&mut buf, w, x, y, if *danger { danger_fg } else { mint });
+                                put_px(
+                                    &mut buf,
+                                    w,
+                                    x,
+                                    y,
+                                    if *danger { danger_fg } else { mint },
+                                );
                             }
                         }
                     }
 
-                    let text_y = y0 + (y1.saturating_sub(y0).saturating_sub(glyph_h)) / 2;
-
-                    // Active mint dot indicator for toggled options (Fullscreen, Slideshow)
+                    // Active mint dot for toggled items (Fullscreen, Slideshow)
                     if *checked {
-                        let dot_r = (font_scale + 1).min(4);
-                        let cx = pad_x / 2 + 2;
-                        let cy = (y0 + y1) / 2;
-                        for dy in 0..=(dot_r * 2) {
-                            for dx in 0..=(dot_r * 2) {
-                                let ox = dx as isize - dot_r as isize;
-                                let oy = dy as isize - dot_r as isize;
-                                if ox * ox + oy * oy <= (dot_r * dot_r) as isize {
-                                    let px_x = (cx as isize + ox).max(0) as usize;
-                                    let px_y = (cy as isize + oy).max(0) as usize;
-                                    if px_x < w && px_y < h {
-                                        put_px(&mut buf, w, px_x, px_y, mint);
+                        let dot_r = (3.0 * s).round() as isize;
+                        let cx = (11.0 * s).round() as isize;
+                        let cy = ((y0 + y1) / 2) as isize;
+                        for dy in -dot_r..=dot_r {
+                            for dx in -dot_r..=dot_r {
+                                if dx * dx + dy * dy <= dot_r * dot_r {
+                                    let px = cx + dx;
+                                    let py = cy + dy;
+                                    if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
+                                        put_px(&mut buf, w, px as usize, py as usize, mint);
                                     }
                                 }
                             }
@@ -427,19 +527,72 @@ impl ContextMenu {
                     } else {
                         text_fg
                     };
-                    draw_text(&mut buf, w, h, pad_x + 6, text_y, label, font_scale, fg);
 
-                    // Right-aligned shortcut hint
-                    let sc_w = shortcut.len().saturating_mul(step_x).saturating_sub(font_scale);
-                    if w > sc_w + pad_x + glyph_w {
-                        let sc_x = w - pad_x - sc_w;
-                        draw_text(&mut buf, w, h, sc_x, text_y, shortcut, font_scale, shortcut_fg);
+                    if let Some(f) = font {
+                        let sf = f.as_scaled(label_scale);
+                        let row_mid = (y0 + y1) as f32 * 0.5;
+                        let baseline = row_mid + (sf.ascent() + sf.descent()) * 0.5 - 0.5;
+                        draw_ttf_text(&mut buf, w, h, f, label_scale, pad_left, baseline, label, fg);
+
+                        if !shortcut.is_empty() {
+                            let sc_w = measure_text(f, sc_scale, shortcut);
+                            let sc_sf = f.as_scaled(sc_scale);
+                            let sc_baseline = row_mid + (sc_sf.ascent() + sc_sf.descent()) * 0.5 - 0.5;
+                            let sc_x = (w as f32 - pad_right - sc_w).max(pad_left);
+                            draw_ttf_text(
+                                &mut buf,
+                                w,
+                                h,
+                                f,
+                                sc_scale,
+                                sc_x,
+                                sc_baseline,
+                                shortcut,
+                                shortcut_fg,
+                            );
+                        }
                     }
                 }
             }
         }
 
         buf
+    }
+}
+
+fn draw_ttf_text(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    font: &FontVec,
+    scale: PxScale,
+    x0: f32,
+    baseline_y: f32,
+    text: &str,
+    color: [u8; 4],
+) {
+    let sf = font.as_scaled(scale);
+    let mut cursor_x = x0;
+    let mut prev = None;
+
+    for ch in text.chars() {
+        let gid = font.glyph_id(ch);
+        if let Some(p) = prev {
+            cursor_x += sf.kern(p, gid);
+        }
+        let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            outlined.draw(|gx, gy, cov| {
+                let px = bounds.min.x as i32 + gx as i32;
+                let py = bounds.min.y as i32 + gy as i32;
+                if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
+                    blend_px(buf, w, px as usize, py as usize, color, cov);
+                }
+            });
+        }
+        cursor_x += sf.h_advance(gid);
+        prev = Some(gid);
     }
 }
 
@@ -450,86 +603,18 @@ fn put_px(buf: &mut [u8], w: usize, x: usize, y: usize, c: [u8; 4]) {
     }
 }
 
-fn draw_text(
-    buf: &mut [u8],
-    w: usize,
-    h: usize,
-    x0: usize,
-    y0: usize,
-    text: &str,
-    scale: usize,
-    color: [u8; 4],
-) {
-    let mut cx = x0;
-    for ch in text.chars() {
-        let rows = glyph_5x7(ch);
-        for (ry, bits) in rows.iter().enumerate() {
-            for rx in 0..5 {
-                if (bits & (1 << (4 - rx))) != 0 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let px = cx + rx * scale + sx;
-                            let py = y0 + ry * scale + sy;
-                            if px < w && py < h {
-                                put_px(buf, w, px, py, color);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cx += 6 * scale;
+fn blend_px(buf: &mut [u8], w: usize, x: usize, y: usize, fg: [u8; 4], cov: f32) {
+    let a = (cov.clamp(0.0, 1.0) * (fg[3] as f32 / 255.0)).clamp(0.0, 1.0);
+    if a <= 0.001 {
+        return;
     }
-}
-
-/// Compact 5x7 crisp bitmap font for menu labels & shortcut hints.
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
-        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        '%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
-        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
-        _ => [0x00; 7],
+    let idx = (y * w + x) * 4;
+    if idx + 3 >= buf.len() {
+        return;
     }
+    let inv = 1.0 - a;
+    buf[idx] = (fg[0] as f32 * a + buf[idx] as f32 * inv).round() as u8;
+    buf[idx + 1] = (fg[1] as f32 * a + buf[idx + 1] as f32 * inv).round() as u8;
+    buf[idx + 2] = (fg[2] as f32 * a + buf[idx + 2] as f32 * inv).round() as u8;
+    buf[idx + 3] = ((a + (buf[idx + 3] as f32 / 255.0) * inv).min(1.0) * 255.0).round() as u8;
 }
