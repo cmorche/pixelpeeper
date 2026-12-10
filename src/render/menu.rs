@@ -295,13 +295,13 @@ impl ContextMenu {
 
     fn layout(&mut self, cursor: [f32; 2], viewport: [f32; 2], scale_factor: f64) {
         let s = (scale_factor.clamp(1.0, 2.5)) as f32;
-        let font_px = 13.5 * s;
-        let sc_px = 12.0 * s;
-        let pad_left = 22.0 * s;
-        let pad_right = 14.0 * s;
-        let min_gap = 26.0 * s;
+        let font_px = 20.0 * s;
+        let sc_px = 17.5 * s;
+        let pad_left = 26.0 * s;
+        let pad_right = 18.0 * s;
+        let min_gap = 32.0 * s;
 
-        let mut max_row_w = 180.0 * s;
+        let mut max_row_w = 220.0 * s;
         if let Some(font) = load_system_font() {
             let label_scale = PxScale::from(font_px);
             let sc_scale = PxScale::from(sc_px);
@@ -317,13 +317,13 @@ impl ContextMenu {
                 }
             }
         } else {
-            max_row_w = 260.0 * s;
+            max_row_w = 280.0 * s;
         }
 
-        let width = (max_row_w.ceil() as u32).min((viewport[0] - 12.0).max(120.0) as u32);
-        let pad_y = (5.0 * s).round() as u32;
-        let row_h = (25.0 * s).round() as u32;
-        let sep_h = (9.0 * s).round() as u32;
+        let width = (max_row_w.ceil() as u32).min((viewport[0] - 12.0).max(140.0) as u32);
+        let pad_y = (7.0 * s).round() as u32;
+        let row_h = (34.0 * s).round() as u32;
+        let sep_h = (11.0 * s).round() as u32;
 
         self.row_rects.clear();
         let mut y = pad_y;
@@ -461,10 +461,10 @@ impl ContextMenu {
         }
 
         let font = load_system_font();
-        let label_scale = PxScale::from(13.5 * s);
-        let sc_scale = PxScale::from(12.0 * s);
-        let pad_left = 22.0 * s;
-        let pad_right = 14.0 * s;
+        let label_scale = PxScale::from(20.0 * s);
+        let sc_scale = PxScale::from(17.5 * s);
+        let pad_left = 26.0 * s;
+        let pad_right = 18.0 * s;
 
         for (i, entry) in self.entries.iter().enumerate() {
             let (y0, y1) = self.row_rects[i];
