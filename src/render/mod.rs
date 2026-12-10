@@ -254,7 +254,8 @@ impl GpuContext {
 
 /// Computes ideal physical window dimensions for ImageGlass-style "Window Fit":
 /// - Opens at exact 1:1 physical pixels if the image fits within `max_screen_fraction` of monitor.
-/// - Otherwise scales proportionally to fit cleanly inside the usable monitor area.
+/// - Otherwise scales proportionally to fit cleanly inside the usable monitor area,
+///   preserving the exact image aspect ratio.
 pub fn compute_window_fit_physical(
     img_w: u32,
     img_h: u32,
@@ -268,14 +269,13 @@ pub fn compute_window_fit_physical(
     let iw = img_w.max(1) as f64;
     let ih = img_h.max(1) as f64;
 
-    if iw <= max_w && ih <= max_h {
-        let win_w = (iw.round() as u32).max(220);
-        let win_h = (ih.round() as u32).max(160);
-        (win_w, win_h, 1.0)
+    let scale = if iw <= max_w && ih <= max_h {
+        1.0
     } else {
-        let scale = (max_w / iw).min(max_h / ih);
-        let win_w = ((iw * scale).round() as u32).max(220);
-        let win_h = ((ih * scale).round() as u32).max(160);
-        (win_w, win_h, scale as f32)
-    }
+        (max_w / iw).min(max_h / ih)
+    };
+
+    let win_w = ((iw * scale).round() as u32).max(160);
+    let win_h = ((ih * scale).round() as u32).max(120);
+    (win_w, win_h, scale as f32)
 }

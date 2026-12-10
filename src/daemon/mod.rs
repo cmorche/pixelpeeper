@@ -186,13 +186,14 @@ impl ViewerWindow {
             .window
             .current_monitor()
             .or_else(|| self.window.primary_monitor())
+            .or_else(|| self.window.available_monitors().next())
             .map(|m| {
                 let s = m.size();
                 (s.width, s.height)
             })
             .unwrap_or((1920, 1080));
 
-        let (win_w, win_h, fit_zoom) = compute_window_fit_physical(
+        let (win_w, win_h, _fit_zoom) = compute_window_fit_physical(
             img.width,
             img.height,
             mon_w,
@@ -203,12 +204,29 @@ impl ViewerWindow {
         let _ = self
             .window
             .request_inner_size(PhysicalSize::new(win_w, win_h));
-        self.view.fit_zoom = fit_zoom;
-        self.view.zoom = fit_zoom;
-        self.view.pan = [0.0, 0.0];
+        // Fit against the actual current surface dimensions until Wayland sends Resized
+        let vp = self.viewport_f32();
+        self.view.reset_to_fit(vp, [img.width as f32, img.height as f32]);
     }
 
     fn render(&mut self, gpu_ctx: &GpuContext) {
+        // Keep swapchain surface strictly synced with actual Wayland window size so KWin never stretches it
+        let actual = self.window.inner_size();
+        if actual.width > 0
+            && actual.height > 0
+            && (actual.width != self.gpu.config.width || actual.height != self.gpu.config.height)
+        {
+            self.gpu.config.width = actual.width;
+            self.gpu.config.height = actual.height;
+            self.gpu
+                .surface
+                .configure(&gpu_ctx.device, &self.gpu.config);
+            let vp = self.viewport_f32();
+            let img_sz = self.image_size_f32();
+            self.view.update_fit_zoom(vp, img_sz);
+            self.upload_current_frame(gpu_ctx, self.view.zoom >= 0.99);
+        }
+
         let Some(bind_group) = &self.gpu.bind_group else {
             return;
         };
@@ -329,9 +347,33 @@ impl PixelPeeperApp {
 
     fn open_window(&mut self, event_loop: &ActiveEventLoop, path: PathBuf) {
         let folder = scan_folder_for_file(&path);
+
+        // Probe image header (<0.2 ms) so the window spawns at the exact aspect ratio on Frame 0
+        let (mon_w, mon_h) = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next())
+            .map(|m| {
+                let s = m.size();
+                (s.width, s.height)
+            })
+            .unwrap_or((1920, 1080));
+
+        let init_size = if let Ok((iw, ih)) = ::image::image_dimensions(&path) {
+            let (w, h, _) = compute_window_fit_physical(
+                iw,
+                ih,
+                mon_w,
+                mon_h,
+                self.config.max_screen_fraction,
+            );
+            PhysicalSize::new(w, h)
+        } else {
+            PhysicalSize::new(960u32, 640u32)
+        };
+
         let attrs = WindowAttributes::default()
             .with_title("PixelPeeper")
-            .with_inner_size(PhysicalSize::new(960u32, 640u32));
+            .with_inner_size(init_size);
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -794,7 +836,7 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                let mut should_advance = false;
+                let mut click_step: isize = 0;
                 if let Some(win) = self.windows.get_mut(&window_id) {
                     match state {
                         ElementState::Pressed => {
@@ -804,7 +846,13 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                         }
                         ElementState::Released => {
                             if win.view.press_origin.is_some() && !win.view.dragged {
-                                should_advance = true;
+                                let vp_w = win.viewport_f32()[0];
+                                // Left half click -> previous image; right half click -> next image
+                                click_step = if win.view.cursor_pos[0] < vp_w * 0.5 {
+                                    -1
+                                } else {
+                                    1
+                                };
                             }
                             win.view.press_origin = None;
                             win.view.last_drag_pos = None;
@@ -812,8 +860,8 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                         }
                     }
                 }
-                if should_advance {
-                    self.step_image(window_id, 1);
+                if click_step != 0 {
+                    self.step_image(window_id, click_step);
                 }
             }
 

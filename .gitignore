@@ -1,4 +1,5 @@
 /target
+/website
 **/*.rs.bk
 *.swp
 .DS_Store

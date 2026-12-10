@@ -18,8 +18,8 @@ A fast, minimalist, hardware-accelerated image viewer for **Fedora / Wayland** (
 
 | Input | Action |
 | :--- | :--- |
-| `Space` / `Right Arrow` / Quick Left-Click | Next image |
-| `Left Arrow` | Previous image |
+| `Space` / `Right Arrow` / Click Right Half | Next image |
+| `Left Arrow` / Click Left Half | Previous image |
 | 2-Finger Left / Right Trackpad Swipe (at fit zoom) | Next / Previous image (Chromium-style hysteresis) |
 | Mouse Scrollwheel / Trackpad Pinch / `Ctrl` + Scroll | Zoom toward cursor |
 | Left-Click + Drag / 2-Finger Scroll (when zoomed in) | Pan image |
