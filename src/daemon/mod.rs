@@ -1,0 +1,951 @@
+pub mod ipc;
+
+use crate::config::Config;
+use crate::folder::{FolderListing, scan_folder_for_file};
+use crate::image::cache::{DecodeReady, GlobalImageCache};
+use crate::image::decode::DecodedImage;
+use crate::image::scaler::resize_lanczos3;
+use crate::input::ViewState;
+use crate::input::swipe::{SwipeAction, SwipeRecognizer};
+use crate::platform::clipboard::StackingClipboard;
+use crate::platform::filemanager::reveal_in_file_manager;
+use crate::render::{GpuContext, ShaderUniforms, compute_window_fit_physical};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use wgpu::util::DeviceExt;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{Window, WindowAttributes, WindowId};
+
+#[derive(Debug)]
+pub enum AppEvent {
+    OpenPaths(Vec<PathBuf>),
+    ImageDecoded(DecodeReady),
+}
+
+struct GpuSurfaceState {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    uniform_buf: wgpu::Buffer,
+    bind_group: Option<wgpu::BindGroup>,
+    _texture: Option<wgpu::Texture>,
+    /// True if currently uploaded texture is Lanczos3-prescaled to viewport size.
+    uploaded_is_prescaled: bool,
+    uploaded_dims: (u32, u32),
+}
+
+struct ViewerWindow {
+    window: Arc<Window>,
+    gpu: GpuSurfaceState,
+    folder: FolderListing,
+    generation: Arc<AtomicU64>,
+    current_image: Option<Arc<DecodedImage>>,
+    frame_index: usize,
+    next_frame_at: Option<Instant>,
+    view: ViewState,
+    swipe: SwipeRecognizer,
+    focused: bool,
+    status_flash: Option<(String, Instant)>,
+    last_fitted_path: Option<PathBuf>,
+}
+
+impl ViewerWindow {
+    fn current_path(&self) -> &PathBuf {
+        &self.folder.files[self.folder.current_index]
+    }
+
+    fn viewport_f32(&self) -> [f32; 2] {
+        [
+            self.gpu.config.width.max(1) as f32,
+            self.gpu.config.height.max(1) as f32,
+        ]
+    }
+
+    fn image_size_f32(&self) -> [f32; 2] {
+        if let Some(img) = &self.current_image {
+            [img.width.max(1) as f32, img.height.max(1) as f32]
+        } else {
+            self.viewport_f32()
+        }
+    }
+
+    fn update_title(&self, clipboard_count: usize) {
+        let path = self.current_path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("PixelPeeper");
+        let idx = self.folder.current_index + 1;
+        let total = self.folder.files.len();
+        let zoom_pct = (self.view.zoom * 100.0).round() as u32;
+
+        let mut title = format!("{name} — [{idx}/{total}] — {zoom_pct}%");
+        if let Some((msg, until)) = &self.status_flash {
+            if Instant::now() < *until {
+                title.push_str(&format!("  •  {msg}"));
+            }
+        } else if clipboard_count > 0 {
+            title.push_str(&format!("  •  [Stacked: {clipboard_count}]"));
+        }
+        self.window.set_title(&title);
+    }
+
+    fn upload_current_frame(&mut self, gpu_ctx: &GpuContext, force_full_res: bool) {
+        let Some(img) = &self.current_image else {
+            return;
+        };
+        let frame_idx = self.frame_index % img.frames.len();
+        let frame = &img.frames[frame_idx];
+
+        let vp = self.viewport_f32();
+        let target_w = (img.width as f32 * self.view.zoom).round().max(1.0) as u32;
+        let target_h = (img.height as f32 * self.view.zoom).round().max(1.0) as u32;
+
+        // Use SIMD Lanczos3 downscaling for crisp static images displayed below 100%
+        let use_lanczos = !force_full_res
+            && !img.is_animated()
+            && self.view.zoom < 0.99
+            && target_w < img.width
+            && target_h < img.height
+            && target_w <= vp[0] as u32 + 4
+            && target_h <= vp[1] as u32 + 4;
+
+        let (tex, prescaled, dims) = if use_lanczos {
+            if let Some(scaled) =
+                resize_lanczos3(&frame.rgba, img.width, img.height, target_w, target_h)
+            {
+                (
+                    gpu_ctx.upload_rgba_texture(target_w, target_h, &scaled),
+                    true,
+                    (target_w, target_h),
+                )
+            } else {
+                (
+                    gpu_ctx.upload_rgba_texture(img.width, img.height, &frame.rgba),
+                    false,
+                    (img.width, img.height),
+                )
+            }
+        } else {
+            (
+                gpu_ctx.upload_rgba_texture(img.width, img.height, &frame.rgba),
+                false,
+                (img.width, img.height),
+            )
+        };
+
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = gpu_ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp-frame-bg"),
+            layout: &gpu_ctx.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.gpu.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&gpu_ctx.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&gpu_ctx.nearest_sampler),
+                },
+            ],
+        });
+
+        self.gpu.bind_group = Some(bind_group);
+        self.gpu._texture = Some(tex);
+        self.gpu.uploaded_is_prescaled = prescaled;
+        self.gpu.uploaded_dims = dims;
+    }
+
+    fn apply_window_fit(&mut self, config: &Config) {
+        let Some(img) = &self.current_image else {
+            return;
+        };
+
+        if self.window.is_maximized() || self.window.fullscreen().is_some() {
+            let vp = self.viewport_f32();
+            self.view.reset_to_fit(vp, [img.width as f32, img.height as f32]);
+            return;
+        }
+
+        let (mon_w, mon_h) = self
+            .window
+            .current_monitor()
+            .or_else(|| self.window.primary_monitor())
+            .map(|m| {
+                let s = m.size();
+                (s.width, s.height)
+            })
+            .unwrap_or((1920, 1080));
+
+        let (win_w, win_h, fit_zoom) = compute_window_fit_physical(
+            img.width,
+            img.height,
+            mon_w,
+            mon_h,
+            config.max_screen_fraction,
+        );
+
+        let _ = self
+            .window
+            .request_inner_size(PhysicalSize::new(win_w, win_h));
+        self.view.fit_zoom = fit_zoom;
+        self.view.zoom = fit_zoom;
+        self.view.pan = [0.0, 0.0];
+    }
+
+    fn render(&mut self, gpu_ctx: &GpuContext) {
+        let Some(bind_group) = &self.gpu.bind_group else {
+            return;
+        };
+
+        let uniforms = ShaderUniforms {
+            viewport_size: self.viewport_f32(),
+            image_size: self.image_size_f32(),
+            pan_offset: self.view.pan,
+            zoom: self.view.zoom,
+            filter_mode: self.view.filter_mode(),
+            swipe_progress: self.swipe.progress(),
+            _pad: [0.0; 3],
+        };
+        gpu_ctx
+            .queue
+            .write_buffer(&self.gpu.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let frame = match self.gpu.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.gpu
+                    .surface
+                    .configure(&gpu_ctx.device, &self.gpu.config);
+                return;
+            }
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                log::error!("GPU surface out of memory");
+                return;
+            }
+            Err(_) => return,
+        };
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = gpu_ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pp-encoder"),
+            });
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pp-render-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.09,
+                            g: 0.09,
+                            b: 0.10,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            rpass.set_pipeline(&self.gpu.pipeline);
+            rpass.set_bind_group(0, bind_group, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+
+        gpu_ctx.queue.submit(std::iter::once(encoder.finish()));
+        frame.present();
+    }
+}
+
+pub struct PixelPeeperApp {
+    config: Config,
+    initial_paths: Vec<PathBuf>,
+    gpu: Option<GpuContext>,
+    cache: Arc<GlobalImageCache>,
+    clipboard: StackingClipboard,
+    windows: HashMap<WindowId, ViewerWindow>,
+}
+
+impl PixelPeeperApp {
+    pub fn run(config: Config, initial_paths: Vec<PathBuf>) -> Result<(), String> {
+        let event_loop = EventLoop::<AppEvent>::with_user_event()
+            .build()
+            .map_err(|e| format!("Failed to create Wayland event loop: {e}"))?;
+        let proxy = event_loop.create_proxy();
+
+        let decode_proxy = proxy.clone();
+        let cache = Arc::new(GlobalImageCache::new(
+            config.max_memory_bytes(),
+            config.max_animation_cache_bytes(),
+            move |ready| {
+                let _ = decode_proxy.send_event(AppEvent::ImageDecoded(ready));
+            },
+        ));
+
+        let ipc_proxy = proxy.clone();
+        ipc::spawn_ipc_listener(move |paths| {
+            let _ = ipc_proxy.send_event(AppEvent::OpenPaths(paths));
+        });
+
+        let mut app = Self {
+            config,
+            initial_paths,
+            gpu: None,
+            cache,
+            clipboard: StackingClipboard::new(),
+            windows: HashMap::new(),
+        };
+
+        let res = event_loop
+            .run_app(&mut app)
+            .map_err(|e| format!("Event loop error: {e}"));
+        ipc::cleanup_socket();
+        res
+    }
+
+    fn open_window(&mut self, event_loop: &ActiveEventLoop, path: PathBuf) {
+        let folder = scan_folder_for_file(&path);
+        let attrs = WindowAttributes::default()
+            .with_title("PixelPeeper")
+            .with_inner_size(PhysicalSize::new(960u32, 640u32));
+
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                log::error!("Failed to create window: {e}");
+                return;
+            }
+        };
+
+        let surface = if let Some(gpu) = &self.gpu {
+            match gpu.instance.create_surface(Arc::clone(&window)) {
+                Ok(s) => s,
+                Err(e) => {
+                    log::error!("Failed to create surface: {e}");
+                    return;
+                }
+            }
+        } else {
+            match GpuContext::new(&self.config, Arc::clone(&window)) {
+                Ok((ctx, surf)) => {
+                    self.gpu = Some(ctx);
+                    surf
+                }
+                Err(e) => {
+                    log::error!("GPU initialization failed: {e}");
+                    return;
+                }
+            }
+        };
+
+        let gpu_ctx = self.gpu.as_ref().unwrap();
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&gpu_ctx.adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+
+        let surf_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&gpu_ctx.device, &surf_config);
+
+        let pipeline = gpu_ctx.create_pipeline(format);
+        let init_uniforms = ShaderUniforms {
+            viewport_size: [surf_config.width as f32, surf_config.height as f32],
+            image_size: [1.0, 1.0],
+            pan_offset: [0.0, 0.0],
+            zoom: 1.0,
+            filter_mode: 0,
+            swipe_progress: 0.0,
+            _pad: [0.0; 3],
+        };
+        let uniform_buf = gpu_ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("pp-uniform-buf"),
+                contents: bytemuck::bytes_of(&init_uniforms),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+
+        let win_id = window.id();
+        let viewer = ViewerWindow {
+            window,
+            gpu: GpuSurfaceState {
+                surface,
+                config: surf_config,
+                pipeline,
+                uniform_buf,
+                bind_group: None,
+                _texture: None,
+                uploaded_is_prescaled: false,
+                uploaded_dims: (0, 0),
+            },
+            folder,
+            generation: Arc::new(AtomicU64::new(1)),
+            current_image: None,
+            frame_index: 0,
+            next_frame_at: None,
+            view: ViewState::new(),
+            swipe: SwipeRecognizer::new(self.config.swipe_threshold_px),
+            focused: true,
+            status_flash: None,
+            last_fitted_path: None,
+        };
+
+        self.windows.insert(win_id, viewer);
+        self.load_and_precache(win_id);
+    }
+
+    fn load_and_precache(&mut self, win_id: WindowId) {
+        let Some(win) = self.windows.get_mut(&win_id) else {
+            return;
+        };
+
+        let generation = win.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let current_path = win.current_path().clone();
+        let len = win.folder.files.len();
+        let idx = win.folder.current_index;
+
+        // Immediately display if already in cache
+        if let Some(img) = self.cache.get(&current_path) {
+            let needs_full = self.cache.needs_full_res(&current_path);
+            self.bind_image_to_window(win_id, current_path.clone(), img);
+            if needs_full {
+                if let Some(w) = self.windows.get(&win_id) {
+                    self.cache.request_decode(
+                        current_path.clone(),
+                        generation,
+                        Arc::clone(&w.generation),
+                        true,
+                    );
+                }
+            }
+        } else if let Some(w) = self.windows.get(&win_id) {
+            self.cache.request_decode(
+                current_path.clone(),
+                generation,
+                Arc::clone(&w.generation),
+                true,
+            );
+            w.update_title(self.clipboard.len());
+        }
+
+        // Schedule priority lookahead: i+1, i+2, i-1, i+3, i+4, i+5
+        if len > 1 {
+            let mut offsets: Vec<isize> = Vec::new();
+            let ahead = self.config.precache_ahead as isize;
+            let behind = self.config.precache_behind as isize;
+            if ahead >= 1 {
+                offsets.push(1);
+            }
+            if ahead >= 2 {
+                offsets.push(2);
+            }
+            for b in 1..=behind {
+                offsets.push(-b);
+            }
+            for a in 3..=ahead {
+                offsets.push(a);
+            }
+
+            if let Some(w) = self.windows.get(&win_id) {
+                let mut seen = HashSet::new();
+                seen.insert(idx);
+                for off in offsets {
+                    let target_idx = ((idx as isize + off).rem_euclid(len as isize)) as usize;
+                    if seen.insert(target_idx) {
+                        let p = w.folder.files[target_idx].clone();
+                        self.cache
+                            .request_decode(p, generation, Arc::clone(&w.generation), false);
+                    }
+                }
+            }
+        }
+
+        self.sync_cache_pins();
+    }
+
+    fn bind_image_to_window(&mut self, win_id: WindowId, path: PathBuf, img: Arc<DecodedImage>) {
+        let Some(gpu_ctx) = &self.gpu else {
+            return;
+        };
+        let Some(win) = self.windows.get_mut(&win_id) else {
+            return;
+        };
+
+        let is_new_file = win.last_fitted_path.as_ref() != Some(&path);
+        win.current_image = Some(Arc::clone(&img));
+        win.frame_index = 0;
+
+        if img.is_animated() {
+            win.next_frame_at = Some(Instant::now() + img.frames[0].delay);
+        } else {
+            win.next_frame_at = None;
+        }
+
+        if is_new_file {
+            win.last_fitted_path = Some(path);
+            win.apply_window_fit(&self.config);
+        }
+
+        win.upload_current_frame(gpu_ctx, false);
+        win.update_title(self.clipboard.len());
+        win.window.request_redraw();
+    }
+
+    fn step_image(&mut self, win_id: WindowId, delta: isize) {
+        let Some(win) = self.windows.get_mut(&win_id) else {
+            return;
+        };
+        let len = win.folder.files.len();
+        if len <= 1 {
+            return;
+        }
+        win.folder.current_index =
+            ((win.folder.current_index as isize + delta).rem_euclid(len as isize)) as usize;
+        self.load_and_precache(win_id);
+    }
+
+    fn sync_cache_pins(&self) {
+        let mut active = HashSet::new();
+        let mut unfocused = HashMap::new();
+        for win in self.windows.values() {
+            let p = win.current_path().clone();
+            if win.focused {
+                active.insert(p);
+            } else {
+                unfocused.insert(p, (win.gpu.config.width, win.gpu.config.height));
+            }
+        }
+        self.cache.update_pins(active, unfocused);
+    }
+
+    fn ensure_full_res_if_zoomed(&mut self, win_id: WindowId) {
+        let Some(gpu_ctx) = &self.gpu else {
+            return;
+        };
+        let Some(win) = self.windows.get_mut(&win_id) else {
+            return;
+        };
+        if win.gpu.uploaded_is_prescaled && win.view.zoom >= 0.99 {
+            win.upload_current_frame(gpu_ctx, true);
+        }
+    }
+}
+
+impl ApplicationHandler<AppEvent> for PixelPeeperApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.windows.is_empty() && !self.initial_paths.is_empty() {
+            let paths = std::mem::take(&mut self.initial_paths);
+            for p in paths {
+                self.open_window(event_loop, p);
+            }
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::OpenPaths(paths) => {
+                for p in paths {
+                    self.open_window(event_loop, p);
+                }
+            }
+            AppEvent::ImageDecoded(ready) => {
+                if let Some(err) = ready.error {
+                    log::warn!("Image decode error for {}: {err}", ready.path.display());
+                    return;
+                }
+                let matching_windows: Vec<WindowId> = self
+                    .windows
+                    .iter()
+                    .filter(|(_, w)| *w.current_path() == ready.path)
+                    .map(|(id, _)| *id)
+                    .collect();
+
+                if !matching_windows.is_empty() {
+                    if let Some(img) = self.cache.get(&ready.path) {
+                        for win_id in matching_windows {
+                            self.bind_image_to_window(win_id, ready.path.clone(), Arc::clone(&img));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.windows.remove(&window_id);
+                self.sync_cache_pins();
+                if self.windows.is_empty() {
+                    event_loop.exit();
+                }
+            }
+
+            WindowEvent::Focused(is_focused) => {
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    win.focused = is_focused;
+                    if is_focused {
+                        if let Some(img) = &win.current_image {
+                            if img.is_animated() {
+                                win.next_frame_at = Some(
+                                    Instant::now()
+                                        + img.frames[win.frame_index % img.frames.len()].delay,
+                                );
+                            }
+                        }
+                        // If full-res was downsampled while unfocused, restore it
+                        let p = win.current_path().clone();
+                        if self.cache.needs_full_res(&p) {
+                            let generation = win.generation.load(Ordering::Relaxed);
+                            self.cache
+                                .request_decode(p, generation, Arc::clone(&win.generation), true);
+                        }
+                    }
+                }
+                self.sync_cache_pins();
+            }
+
+            WindowEvent::Resized(new_size) => {
+                if new_size.width == 0 || new_size.height == 0 {
+                    return;
+                }
+                if let (Some(gpu_ctx), Some(win)) =
+                    (&self.gpu, self.windows.get_mut(&window_id))
+                {
+                    win.gpu.config.width = new_size.width;
+                    win.gpu.config.height = new_size.height;
+                    win.gpu
+                        .surface
+                        .configure(&gpu_ctx.device, &win.gpu.config);
+                    let vp = win.viewport_f32();
+                    let img_sz = win.image_size_f32();
+                    win.view.update_fit_zoom(vp, img_sz);
+                    win.upload_current_frame(gpu_ctx, win.view.zoom >= 0.99);
+                    win.update_title(self.clipboard.len());
+                    win.window.request_redraw();
+                }
+            }
+
+            WindowEvent::ModifiersChanged(mods) => {
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    win.view.modifiers = mods.state();
+                }
+            }
+
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                let ctrl = self
+                    .windows
+                    .get(&window_id)
+                    .map(|w| w.view.modifiers.control_key())
+                    .unwrap_or(false);
+                let shift = self
+                    .windows
+                    .get(&window_id)
+                    .map(|w| w.view.modifiers.shift_key())
+                    .unwrap_or(false);
+
+                match event.logical_key.as_ref() {
+                    Key::Named(NamedKey::Escape) => {
+                        self.windows.remove(&window_id);
+                        self.sync_cache_pins();
+                        if self.windows.is_empty() {
+                            event_loop.exit();
+                        }
+                    }
+                    Key::Named(NamedKey::Space) | Key::Named(NamedKey::ArrowRight) => {
+                        self.step_image(window_id, 1);
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => {
+                        self.step_image(window_id, -1);
+                    }
+                    Key::Character("l") | Key::Character("L") if !ctrl => {
+                        if let Some(win) = self.windows.get(&window_id) {
+                            reveal_in_file_manager(win.current_path().clone());
+                        }
+                    }
+                    Key::Character("c") | Key::Character("C") if ctrl && shift => {
+                        self.clipboard.clear();
+                        if let Some(win) = self.windows.get_mut(&window_id) {
+                            win.status_flash = Some((
+                                "Clipboard stack cleared".to_string(),
+                                Instant::now() + Duration::from_millis(1400),
+                            ));
+                            win.update_title(0);
+                        }
+                    }
+                    Key::Character("c") | Key::Character("C") if ctrl => {
+                        let path = self.windows.get(&window_id).map(|w| w.current_path().clone());
+                        if let Some(p) = path {
+                            match self.clipboard.push_and_copy(&p) {
+                                Ok(count) => {
+                                    let msg = if count == 1 {
+                                        "Copied (1 image)".to_string()
+                                    } else {
+                                        format!("Stacked {count} images")
+                                    };
+                                    if let Some(win) = self.windows.get_mut(&window_id) {
+                                        win.status_flash = Some((
+                                            msg,
+                                            Instant::now() + Duration::from_millis(1500),
+                                        ));
+                                        win.update_title(count);
+                                    }
+                                }
+                                Err(e) => log::warn!("{e}"),
+                            }
+                        }
+                    }
+                    Key::Character("0") => {
+                        if let Some(win) = self.windows.get_mut(&window_id) {
+                            let vp = win.viewport_f32();
+                            let img_sz = win.image_size_f32();
+                            if win.view.is_zoomed_in() {
+                                win.view.reset_to_fit(vp, img_sz);
+                            } else {
+                                win.view.zoom = 1.0;
+                                win.view.pan = [0.0, 0.0];
+                            }
+                            win.update_title(self.clipboard.len());
+                            win.window.request_redraw();
+                        }
+                        self.ensure_full_res_if_zoomed(window_id);
+                    }
+                    _ => {}
+                }
+            }
+
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    let pos = [position.x as f32, position.y as f32];
+                    win.view.cursor_pos = pos;
+
+                    if let Some(origin) = win.view.press_origin {
+                        let dx = pos[0] - origin[0];
+                        let dy = pos[1] - origin[1];
+                        if (dx * dx + dy * dy).sqrt() >= self.config.drag_threshold_px as f32 {
+                            win.view.dragged = true;
+                        }
+                        if win.view.dragged && win.view.is_zoomed_in() {
+                            if let Some(prev) = win.view.last_drag_pos {
+                                let vp = win.viewport_f32();
+                                let img_sz = win.image_size_f32();
+                                win.view.pan_by(pos[0] - prev[0], pos[1] - prev[1], vp, img_sz);
+                                win.window.request_redraw();
+                            }
+                        }
+                        win.view.last_drag_pos = Some(pos);
+                    }
+                }
+            }
+
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let mut should_advance = false;
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    match state {
+                        ElementState::Pressed => {
+                            win.view.press_origin = Some(win.view.cursor_pos);
+                            win.view.last_drag_pos = Some(win.view.cursor_pos);
+                            win.view.dragged = false;
+                        }
+                        ElementState::Released => {
+                            if win.view.press_origin.is_some() && !win.view.dragged {
+                                should_advance = true;
+                            }
+                            win.view.press_origin = None;
+                            win.view.last_drag_pos = None;
+                            win.view.dragged = false;
+                        }
+                    }
+                }
+                if should_advance {
+                    self.step_image(window_id, 1);
+                }
+            }
+
+            WindowEvent::PinchGesture { delta, .. } => {
+                let factor = (1.0 + delta as f32).clamp(0.5, 2.0);
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    let vp = win.viewport_f32();
+                    let img_sz = win.image_size_f32();
+                    win.view.zoom_at_cursor(factor, vp, img_sz);
+                    win.update_title(self.clipboard.len());
+                    win.window.request_redraw();
+                }
+                self.ensure_full_res_if_zoomed(window_id);
+            }
+
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                let mut swipe_step: isize = 0;
+                let mut did_zoom = false;
+
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    let vp = win.viewport_f32();
+                    let img_sz = win.image_size_f32();
+                    let ctrl = win.view.modifiers.control_key();
+
+                    match delta {
+                        // Discrete mouse scrollwheel -> always zoom toward cursor
+                        MouseScrollDelta::LineDelta(_x, y) => {
+                            if y.abs() > 0.0 {
+                                let factor = self.config.wheel_zoom_step.powf(y);
+                                win.view.zoom_at_cursor(factor, vp, img_sz);
+                                win.update_title(self.clipboard.len());
+                                win.window.request_redraw();
+                                did_zoom = true;
+                            }
+                        }
+                        // Trackpad 2-finger smooth scroll:
+                        // - Ctrl + scroll -> zoom
+                        // - Zoomed in -> 2D pan
+                        // - Default fit -> Chromium-style 2-finger horizontal swipe
+                        MouseScrollDelta::PixelDelta(pos) => {
+                            if ctrl {
+                                let factor = (1.0 + (pos.y as f32) * 0.006).clamp(0.7, 1.4);
+                                win.view.zoom_at_cursor(factor, vp, img_sz);
+                                win.update_title(self.clipboard.len());
+                                win.window.request_redraw();
+                                did_zoom = true;
+                            } else if win.view.is_zoomed_in() {
+                                win.swipe.reset();
+                                win.view.pan_by(pos.x as f32, pos.y as f32, vp, img_sz);
+                                win.window.request_redraw();
+                            } else {
+                                match win.swipe.feed(pos.x, pos.y, phase) {
+                                    SwipeAction::Next => swipe_step = 1,
+                                    SwipeAction::Prev => swipe_step = -1,
+                                    SwipeAction::None => {}
+                                }
+                                win.window.request_redraw();
+                            }
+                        }
+                    }
+                }
+
+                if did_zoom {
+                    self.ensure_full_res_if_zoomed(window_id);
+                }
+                if swipe_step != 0 {
+                    self.step_image(window_id, swipe_step);
+                }
+            }
+
+            WindowEvent::RedrawRequested => {
+                if let (Some(gpu_ctx), Some(win)) =
+                    (&self.gpu, self.windows.get_mut(&window_id))
+                {
+                    win.render(gpu_ctx);
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut earliest_wake: Option<Instant> = None;
+
+        for win in self.windows.values_mut() {
+            // Clear expired transient status flash in titlebar
+            if let Some((_, until)) = &win.status_flash {
+                if now >= *until {
+                    win.status_flash = None;
+                    win.update_title(self.clipboard.len());
+                } else {
+                    earliest_wake = Some(match earliest_wake {
+                        Some(e) => e.min(*until),
+                        None => *until,
+                    });
+                }
+            }
+
+            // Advance looping GIF/WebP animation frames for focused windows
+            if win.focused {
+                if let (Some(img), Some(next_at)) = (&win.current_image, win.next_frame_at) {
+                    if img.is_animated() {
+                        if now >= next_at {
+                            win.frame_index = (win.frame_index + 1) % img.frames.len();
+                            let delay = img.frames[win.frame_index].delay;
+                            let next = now + delay;
+                            win.next_frame_at = Some(next);
+                            if let Some(gpu_ctx) = &self.gpu {
+                                win.upload_current_frame(gpu_ctx, true);
+                            }
+                            win.window.request_redraw();
+                            earliest_wake = Some(match earliest_wake {
+                                Some(e) => e.min(next),
+                                None => next,
+                            });
+                        } else {
+                            earliest_wake = Some(match earliest_wake {
+                                Some(e) => e.min(next_at),
+                                None => next_at,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(wake) = earliest_wake {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}
