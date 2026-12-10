@@ -26,7 +26,26 @@ use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
+#[cfg(target_os = "linux")]
+use winit::platform::wayland::WindowAttributesExtWayland;
+use winit::window::{Fullscreen, Icon, Window, WindowAttributes, WindowId};
+
+fn load_embedded_window_icon() -> Option<Icon> {
+    let svg_bytes = include_bytes!("../../assets/pixelpeeper.svg");
+    let opts = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opts).ok()?;
+    let size = tree.size();
+    let dim = 64u32;
+    let sx = dim as f32 / size.width().max(1.0);
+    let sy = dim as f32 / size.height().max(1.0);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(dim, dim)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(sx, sy),
+        &mut pixmap.as_mut(),
+    );
+    Icon::from_rgba(pixmap.take(), dim, dim).ok()
+}
 
 #[derive(Debug)]
 pub enum AppEvent {
@@ -454,9 +473,16 @@ impl PixelPeeperApp {
             PhysicalSize::new(960u32, 640u32)
         };
 
-        let attrs = WindowAttributes::default()
+        let mut attrs = WindowAttributes::default()
             .with_title("PixelPeeper")
-            .with_inner_size(init_size);
+            .with_inner_size(init_size)
+            .with_window_icon(load_embedded_window_icon());
+
+        #[cfg(target_os = "linux")]
+        {
+            // Match pixelpeeper.desktop so KWin/Wayland shows the PixelPeeper icon in titlebar & taskbar
+            attrs = attrs.with_name("pixelpeeper", "pixelpeeper");
+        }
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
