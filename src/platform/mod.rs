@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod filemanager;
+pub mod share;
 
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use std::path::Path;

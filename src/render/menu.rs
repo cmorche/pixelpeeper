@@ -1,3 +1,5 @@
+use crate::platform::share::{ShareMode, ShareTarget};
+
 /// Actions selectable from the right-click context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
@@ -8,16 +10,19 @@ pub enum MenuAction {
     CopyStack,
     ClearStack,
     RevealInExplorer,
+    OpenShareMenu,
+    BackToMainMenu,
+    ShareTo(usize),
     MoveToTrash,
     CloseWindow,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum MenuEntry {
     Item {
         action: MenuAction,
-        label: &'static str,
-        shortcut: &'static str,
+        label: String,
+        shortcut: String,
         checked: bool,
         danger: bool,
     },
@@ -36,6 +41,10 @@ pub struct ContextMenu {
     entries: Vec<MenuEntry>,
     row_rects: Vec<(u32, u32)>, // (y_start, y_end) in local menu pixels
     pub dirty: bool,
+    last_anchor: [f32; 2],
+    last_viewport: [f32; 2],
+    last_scale: f64,
+    last_state: (bool, bool, bool, usize),
 }
 
 impl ContextMenu {
@@ -49,6 +58,10 @@ impl ContextMenu {
             entries: Vec::new(),
             row_rects: Vec::new(),
             dirty: false,
+            last_anchor: [0.0, 0.0],
+            last_viewport: [960.0, 640.0],
+            last_scale: 1.0,
+            last_state: (false, false, false, 0),
         }
     }
 
@@ -62,33 +75,41 @@ impl ContextMenu {
         is_zoomed_in: bool,
         clipboard_count: usize,
     ) {
-        let s = (scale_factor.clamp(1.0, 2.5)) as f32;
+        self.last_anchor = cursor;
+        self.last_viewport = viewport;
+        self.last_scale = scale_factor;
+        self.last_state = (is_fullscreen, is_slideshow, is_zoomed_in, clipboard_count);
+
         self.entries = vec![
             MenuEntry::Item {
                 action: MenuAction::ToggleFullscreen,
-                label: "Fullscreen",
-                shortcut: "F11",
+                label: "Fullscreen".into(),
+                shortcut: "F11".into(),
                 checked: is_fullscreen,
                 danger: false,
             },
             MenuEntry::Item {
                 action: MenuAction::ToggleSlideshow,
-                label: "Slideshow (3s)",
-                shortcut: "S",
+                label: "Slideshow (3s)".into(),
+                shortcut: "S".into(),
                 checked: is_slideshow,
                 danger: false,
             },
             MenuEntry::Item {
                 action: MenuAction::ToggleFitActual,
-                label: if is_zoomed_in { "Fit to Window" } else { "Actual Size (100%)" },
-                shortcut: "0",
+                label: if is_zoomed_in {
+                    "Fit to Window".into()
+                } else {
+                    "Actual Size (100%)".into()
+                },
+                shortcut: "0".into(),
                 checked: false,
                 danger: false,
             },
             MenuEntry::Item {
                 action: MenuAction::RotateCW,
-                label: "Rotate 90 CW",
-                shortcut: "R",
+                label: "Rotate 90 CW".into(),
+                shortcut: "R".into(),
                 checked: false,
                 danger: false,
             },
@@ -96,45 +117,110 @@ impl ContextMenu {
             MenuEntry::Item {
                 action: MenuAction::CopyStack,
                 label: if clipboard_count == 0 {
-                    "Copy Image"
+                    "Copy Image".into()
                 } else {
-                    "Stack to Clipboard"
+                    "Stack to Clipboard".into()
                 },
-                shortcut: "Ctrl+C",
+                shortcut: "Ctrl+C".into(),
                 checked: false,
                 danger: false,
             },
             MenuEntry::Item {
                 action: MenuAction::ClearStack,
-                label: "Clear Clipboard Stack",
-                shortcut: "Ctrl+Sh+C",
+                label: "Clear Clipboard Stack".into(),
+                shortcut: "Ctrl+Sh+C".into(),
                 checked: false,
                 danger: false,
             },
             MenuEntry::Item {
                 action: MenuAction::RevealInExplorer,
-                label: "Reveal in File Manager",
-                shortcut: "L",
+                label: "Reveal in File Manager".into(),
+                shortcut: "L".into(),
+                checked: false,
+                danger: false,
+            },
+            MenuEntry::Item {
+                action: MenuAction::OpenShareMenu,
+                label: "Share To".into(),
+                shortcut: ">".into(),
                 checked: false,
                 danger: false,
             },
             MenuEntry::Item {
                 action: MenuAction::MoveToTrash,
-                label: "Move to Trash",
-                shortcut: "Del",
+                label: "Move to Trash".into(),
+                shortcut: "Del".into(),
                 checked: false,
                 danger: true,
             },
             MenuEntry::Separator,
             MenuEntry::Item {
                 action: MenuAction::CloseWindow,
-                label: "Close Window",
-                shortcut: "Esc",
+                label: "Close Window".into(),
+                shortcut: "Esc".into(),
                 checked: false,
                 danger: false,
             },
         ];
 
+        self.layout(cursor, viewport, scale_factor);
+    }
+
+    pub fn open_share_submenu(&mut self, targets: &[ShareTarget]) {
+        let mut entries = vec![
+            MenuEntry::Item {
+                action: MenuAction::BackToMainMenu,
+                label: "< Back".into(),
+                shortcut: "".into(),
+                checked: false,
+                danger: false,
+            },
+            MenuEntry::Separator,
+        ];
+
+        if targets.is_empty() {
+            entries.push(MenuEntry::Item {
+                action: MenuAction::CopyStack,
+                label: "No share apps found".into(),
+                shortcut: "Copy".into(),
+                checked: false,
+                danger: false,
+            });
+        } else {
+            for (idx, t) in targets.iter().enumerate() {
+                let hint = match t.mode {
+                    ShareMode::DirectFile => "Send",
+                    ShareMode::CopyAndFocus => "Copy+Open",
+                };
+                entries.push(MenuEntry::Item {
+                    action: MenuAction::ShareTo(idx),
+                    label: t.name.clone(),
+                    shortcut: hint.into(),
+                    checked: false,
+                    danger: false,
+                });
+            }
+        }
+
+        self.entries = entries;
+        self.layout(self.last_anchor, self.last_viewport, self.last_scale);
+    }
+
+    pub fn reopen_main(&mut self) {
+        let (fs, ss, zoomed, clip) = self.last_state;
+        self.open_at(
+            self.last_anchor,
+            self.last_viewport,
+            self.last_scale,
+            fs,
+            ss,
+            zoomed,
+            clip,
+        );
+    }
+
+    fn layout(&mut self, cursor: [f32; 2], viewport: [f32; 2], scale_factor: f64) {
+        let s = (scale_factor.clamp(1.0, 2.5)) as f32;
         let width = (272.0 * s).round() as u32;
         let pad_y = (6.0 * s).round() as u32;
         let row_h = (28.0 * s).round() as u32;
@@ -197,7 +283,9 @@ impl ContextMenu {
             MenuEntry::Item { action, .. } => Some(*action),
             MenuEntry::Separator => None,
         };
-        self.close();
+        if !matches!(action, Some(MenuAction::OpenShareMenu | MenuAction::BackToMainMenu)) {
+            self.close();
+        }
         action
     }
 
@@ -440,6 +528,8 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
         '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
         _ => [0x00; 7],
     }
 }

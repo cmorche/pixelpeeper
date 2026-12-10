@@ -10,6 +10,7 @@ use crate::input::ViewState;
 use crate::input::swipe::{SwipeAction, SwipeRecognizer};
 use crate::platform::clipboard::StackingClipboard;
 use crate::platform::filemanager::{move_to_trash, reveal_in_file_manager};
+use crate::platform::share::{ShareMode, ShareTarget, discover_share_targets, launch_share_target};
 use crate::render::menu::{ContextMenu, MenuAction};
 use crate::render::{GpuContext, ShaderUniforms, compute_window_fit_physical};
 use std::collections::{HashMap, HashSet};
@@ -362,6 +363,7 @@ pub struct PixelPeeperApp {
     gpu: Option<GpuContext>,
     cache: Arc<GlobalImageCache>,
     clipboard: StackingClipboard,
+    share_targets: Vec<ShareTarget>,
 }
 
 impl PixelPeeperApp {
@@ -392,6 +394,7 @@ impl PixelPeeperApp {
             cache,
             clipboard: StackingClipboard::new(),
             windows: HashMap::new(),
+            share_targets: discover_share_targets(),
         };
 
         let res = event_loop
@@ -778,6 +781,40 @@ impl PixelPeeperApp {
             MenuAction::RevealInExplorer => {
                 if let Some(win) = self.windows.get(&win_id) {
                     reveal_in_file_manager(win.current_path().clone());
+                }
+            }
+            MenuAction::OpenShareMenu => {
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    win.context_menu.open_share_submenu(&self.share_targets);
+                    win.window.request_redraw();
+                }
+            }
+            MenuAction::BackToMainMenu => {
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    win.context_menu.reopen_main();
+                    win.window.request_redraw();
+                }
+            }
+            MenuAction::ShareTo(idx) => {
+                if let Some(target) = self.share_targets.get(idx).cloned() {
+                    let path_opt = self.windows.get(&win_id).map(|w| w.current_path().clone());
+                    if let Some(path) = path_opt {
+                        let status_msg = if target.mode == ShareMode::CopyAndFocus {
+                            let _ = self.clipboard.push_and_copy(&path);
+                            format!("Copied for {} — press Ctrl+V", target.name)
+                        } else {
+                            format!("Sharing to {}", target.name)
+                        };
+                        launch_share_target(target, path);
+                        if let Some(win) = self.windows.get_mut(&win_id) {
+                            win.status_flash = Some((
+                                status_msg,
+                                Instant::now() + Duration::from_millis(2400),
+                            ));
+                            win.update_title(self.clipboard.len());
+                            win.window.request_redraw();
+                        }
+                    }
                 }
             }
             MenuAction::MoveToTrash => {
