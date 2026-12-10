@@ -6,6 +6,7 @@ pub enum SortRole {
     Name,
     ModificationTime,
     CreationTime,
+    AccessTime,
     Size,
     Type,
 }
@@ -31,61 +32,63 @@ impl Default for FolderSort {
     }
 }
 
-/// Resolves KDE Dolphin's active sort settings for `dir` using Dolphin's precedence:
+fn read_xattr_view_props(dir: &Path) -> Option<FolderSort> {
+    let raw = xattr::get(dir, "user.kde.fm.viewproperties#1").ok()??;
+    let text = std::str::from_utf8(&raw).ok()?;
+    parse_dolphin_view_props(text)
+}
+
+fn read_dot_directory_props(dir: &Path) -> Option<FolderSort> {
+    let text = fs::read_to_string(dir.join(".directory")).ok()?;
+    parse_dolphin_view_props(&text)
+}
+
+/// Resolves KDE Dolphin's active sort settings for `dir` using Plasma 6 Dolphin's precedence:
 /// 1. Extended attribute `user.kde.fm.viewproperties#1` on `dir`
 /// 2. `<dir>/.directory`
-/// 3. `~/.local/share/dolphin/view_properties/local/<dir>/.directory`
-/// 4. `~/.local/share/dolphin/view_properties/global/.directory`
+/// 3. Extended attribute or `.directory` on `~/.local/share/dolphin/view_properties/local/<dir>`
+/// 4. Extended attribute or `.directory` on `~/.local/share/dolphin/view_properties/global`
 /// 5. Default fallback: Natural Name, Ascending
 pub fn resolve_dolphin_sort(dir: &Path) -> FolderSort {
-    // 1. Extended attribute (modern KDE Plasma 6 Dolphin default)
-    if let Ok(Some(raw)) = xattr::get(dir, "user.kde.fm.viewproperties#1") {
-        if let Ok(text) = std::str::from_utf8(&raw) {
-            if let Some(sort) = parse_dolphin_view_props(text) {
-                log::debug!("Dolphin sort from xattr on {}: {:?}", dir.display(), sort);
-                return sort;
-            }
-        }
+    if let Some(sort) = read_xattr_view_props(dir) {
+        log::info!("Dolphin sort from xattr on {}: {:?}", dir.display(), sort);
+        return sort;
     }
 
-    // 2. In-folder `.directory` file
-    let local_dot_dir = dir.join(".directory");
-    if let Ok(text) = fs::read_to_string(&local_dot_dir) {
-        if let Some(sort) = parse_dolphin_view_props(&text) {
-            log::debug!("Dolphin sort from {}: {:?}", local_dot_dir.display(), sort);
-            return sort;
-        }
+    if let Some(sort) = read_dot_directory_props(dir) {
+        log::info!("Dolphin sort from {}/.directory: {:?}", dir.display(), sort);
+        return sort;
     }
 
-    // 3. Per-folder metadata in ~/.local/share/dolphin/view_properties/local/<abs_path>/.directory
     if let Some(data_dir) = dirs::data_local_dir() {
         let trimmed = dir.to_string_lossy();
         let rel = trimmed.trim_start_matches('/');
-        let per_folder = data_dir
-            .join("dolphin/view_properties/local")
-            .join(rel)
-            .join(".directory");
-        if let Ok(text) = fs::read_to_string(&per_folder) {
-            if let Some(sort) = parse_dolphin_view_props(&text) {
-                log::debug!("Dolphin sort from {}: {:?}", per_folder.display(), sort);
-                return sort;
-            }
+        let per_folder_dir = data_dir.join("dolphin/view_properties/local").join(rel);
+
+        if let Some(sort) = read_xattr_view_props(&per_folder_dir)
+            .or_else(|| read_dot_directory_props(&per_folder_dir))
+        {
+            log::info!(
+                "Dolphin sort from per-folder view_properties {}: {:?}",
+                per_folder_dir.display(),
+                sort
+            );
+            return sort;
         }
 
-        // 4. Global Dolphin view properties
-        let global_props = data_dir.join("dolphin/view_properties/global/.directory");
-        if let Ok(text) = fs::read_to_string(&global_props) {
-            if let Some(sort) = parse_dolphin_view_props(&text) {
-                log::debug!("Dolphin sort from global props: {:?}", sort);
-                return sort;
-            }
+        let global_dir = data_dir.join("dolphin/view_properties/global");
+        if let Some(sort) = read_xattr_view_props(&global_dir)
+            .or_else(|| read_dot_directory_props(&global_dir))
+        {
+            log::info!("Dolphin sort from global view_properties: {:?}", sort);
+            return sort;
         }
     }
 
     FolderSort::default()
 }
 
-/// Parses KDE `.directory` / `viewproperties` INI text for `[Dolphin]` SortRole and SortOrder.
+/// Parses KDE `.directory` / `user.kde.fm.viewproperties#1` INI text for `[Dolphin]` SortRole and SortOrder.
 pub fn parse_dolphin_view_props(text: &str) -> Option<FolderSort> {
     let mut in_dolphin_section = false;
     let mut role: Option<SortRole> = None;
@@ -110,6 +113,7 @@ pub fn parse_dolphin_view_props(text: &str) -> Option<FolderSort> {
                 role = Some(match val.to_ascii_lowercase().as_str() {
                     "modificationtime" | "date" => SortRole::ModificationTime,
                     "creationtime" => SortRole::CreationTime,
+                    "accesstime" => SortRole::AccessTime,
                     "size" => SortRole::Size,
                     "type" | "extension" => SortRole::Type,
                     _ => SortRole::Name,
@@ -139,13 +143,7 @@ mod tests {
 
     #[test]
     fn parses_dolphin_ini() {
-        let ini = r#"
-[Dolphin]
-SortOrder=1
-SortRole=modificationtime
-Timestamp=2026,12,10,3,50,0
-Version=4
-"#;
+        let ini = "[Dolphin]\nHeaderColumnWidths=519,70\nSortOrder=1\nSortRole=modificationtime\nVersion=4\n";
         let parsed = parse_dolphin_view_props(ini).expect("should parse");
         assert_eq!(parsed.role, SortRole::ModificationTime);
         assert_eq!(parsed.order, SortOrder::Descending);

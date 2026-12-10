@@ -31,6 +31,7 @@ struct FileMeta {
     size: u64,
     mtime: SystemTime,
     ctime: SystemTime,
+    atime: SystemTime,
 }
 
 /// Scans the directory containing `target_file` and sorts all supported images
@@ -72,6 +73,10 @@ pub fn scan_folder_for_file(target_file: &Path) -> FolderListing {
                 .as_ref()
                 .and_then(|m| m.created().ok())
                 .unwrap_or(mtime);
+            let atime = meta
+                .as_ref()
+                .and_then(|m| m.accessed().ok())
+                .unwrap_or(mtime);
 
             let ext_lower = path
                 .extension()
@@ -86,6 +91,7 @@ pub fn scan_folder_for_file(target_file: &Path) -> FolderListing {
                 size,
                 mtime,
                 ctime,
+                atime,
             });
         }
     }
@@ -95,6 +101,7 @@ pub fn scan_folder_for_file(target_file: &Path) -> FolderListing {
             SortRole::Name => natord::compare(&a.name_lower, &b.name_lower),
             SortRole::ModificationTime => a.mtime.cmp(&b.mtime),
             SortRole::CreationTime => a.ctime.cmp(&b.ctime),
+            SortRole::AccessTime => a.atime.cmp(&b.atime),
             SortRole::Size => a.size.cmp(&b.size),
             SortRole::Type => a
                 .ext_lower

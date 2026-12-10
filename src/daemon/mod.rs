@@ -42,8 +42,10 @@ struct GpuSurfaceState {
 }
 
 struct ViewerWindow {
-    window: Arc<Window>,
+    // IMPORTANT: `gpu` MUST be declared before `window` so wgpu::Surface is dropped
+    // before the Wayland wl_surface owned by winit::Window.
     gpu: GpuSurfaceState,
+    window: Arc<Window>,
     folder: FolderListing,
     generation: Arc<AtomicU64>,
     current_image: Option<Arc<DecodedImage>>,
@@ -302,10 +304,11 @@ impl ViewerWindow {
 pub struct PixelPeeperApp {
     config: Config,
     initial_paths: Vec<PathBuf>,
+    // IMPORTANT: `windows` MUST be declared before `gpu` so surfaces drop before device/instance.
+    windows: HashMap<WindowId, ViewerWindow>,
     gpu: Option<GpuContext>,
     cache: Arc<GlobalImageCache>,
     clipboard: StackingClipboard,
-    windows: HashMap<WindowId, ViewerWindow>,
 }
 
 impl PixelPeeperApp {
@@ -667,6 +670,7 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                 self.windows.remove(&window_id);
                 self.sync_cache_pins();
                 if self.windows.is_empty() {
+                    self.gpu = None;
                     event_loop.exit();
                 }
             }
@@ -742,6 +746,7 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                         self.windows.remove(&window_id);
                         self.sync_cache_pins();
                         if self.windows.is_empty() {
+                            self.gpu = None;
                             event_loop.exit();
                         }
                     }
@@ -818,12 +823,21 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                         if (dx * dx + dy * dy).sqrt() >= self.config.drag_threshold_px as f32 {
                             win.view.dragged = true;
                         }
-                        if win.view.dragged && win.view.is_zoomed_in() {
-                            if let Some(prev) = win.view.last_drag_pos {
-                                let vp = win.viewport_f32();
-                                let img_sz = win.image_size_f32();
-                                win.view.pan_by(pos[0] - prev[0], pos[1] - prev[1], vp, img_sz);
-                                win.window.request_redraw();
+                        if win.view.dragged {
+                            if win.view.is_zoomed_in() {
+                                if let Some(prev) = win.view.last_drag_pos {
+                                    let vp = win.viewport_f32();
+                                    let img_sz = win.image_size_f32();
+                                    win.view.pan_by(pos[0] - prev[0], pos[1] - prev[1], vp, img_sz);
+                                    win.window.request_redraw();
+                                }
+                            } else {
+                                // Click-and-drag anywhere in the image render relocates the window
+                                win.view.press_origin = None;
+                                win.view.last_drag_pos = None;
+                                win.view.dragged = false;
+                                let _ = win.window.drag_window();
+                                return;
                             }
                         }
                         win.view.last_drag_pos = Some(pos);
@@ -995,5 +1009,12 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Destroy all wgpu surfaces and the GPU instance (Vulkan/EGL) BEFORE winit tears down
+        // the Wayland wl_display, preventing SIGSEGV in Mesa's dri2_teardown_wayland/eglTerminate.
+        self.windows.clear();
+        self.gpu = None;
     }
 }
