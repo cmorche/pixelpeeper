@@ -407,6 +407,7 @@ impl PixelPeeperApp {
             let _ = ipc_proxy.send_event(AppEvent::OpenPaths(paths));
         });
 
+        let share_targets = discover_share_targets(&config.hidden_share_apps);
         let mut app = Self {
             config,
             initial_paths,
@@ -414,7 +415,7 @@ impl PixelPeeperApp {
             cache,
             clipboard: StackingClipboard::new(),
             windows: HashMap::new(),
-            share_targets: discover_share_targets(),
+            share_targets,
             skip_delete_confirm: false,
             undo_stack: Vec::new(),
         };
@@ -1270,6 +1271,39 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                 button: MouseButton::Right,
                 ..
             } => {
+                // Right-clicking an app inside the Share To submenu removes & persists it as hidden
+                let remove_share_idx = self.windows.get(&window_id).and_then(|w| {
+                    if w.context_menu.open {
+                        w.context_menu.right_click_share_index(w.view.cursor_pos)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(idx) = remove_share_idx {
+                    if idx < self.share_targets.len() {
+                        let removed = self.share_targets.remove(idx);
+                        if !self
+                            .config
+                            .hidden_share_apps
+                            .iter()
+                            .any(|h| h.eq_ignore_ascii_case(&removed.name))
+                        {
+                            self.config.hidden_share_apps.push(removed.name.clone());
+                            self.config.save();
+                        }
+                        if let Some(win) = self.windows.get_mut(&window_id) {
+                            win.context_menu.open_share_submenu(&self.share_targets);
+                            win.status_flash = Some((
+                                format!("Removed {} from Share menu", removed.name),
+                                Instant::now() + Duration::from_millis(1800),
+                            ));
+                            win.update_title(self.clipboard.len());
+                            win.window.request_redraw();
+                        }
+                    }
+                    return;
+                }
+
                 if let Some(win) = self.windows.get_mut(&window_id) {
                     if win.confirm_dialog.open {
                         return;

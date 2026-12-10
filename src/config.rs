@@ -37,6 +37,9 @@ pub struct Config {
 
     /// Preferred GPU power profile: "high_performance", "low_power", or "auto".
     pub gpu_preference: String,
+
+    /// Share menu app names hidden by right-clicking them in the Share To submenu.
+    pub hidden_share_apps: Vec<String>,
 }
 
 impl Default for Config {
@@ -52,6 +55,7 @@ impl Default for Config {
             wheel_zoom_step: 1.15,
             slideshow_interval_secs: 3.0,
             gpu_preference: "high_performance".to_string(),
+            hidden_share_apps: Vec::new(),
         }
     }
 }
@@ -82,6 +86,18 @@ impl Config {
                 }
             },
             Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(text) = toml::to_string_pretty(self) {
+            let _ = fs::write(&path, text);
         }
     }
 }

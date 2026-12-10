@@ -57,6 +57,16 @@ const KNOWN_APPS: &[KnownApp] = &[
         exec_hint: "vesktop",
     },
     KnownApp {
+        name: "LocalSend",
+        desktop_ids: &[
+            "org.localsend.localsend_app.desktop",
+            "localsend_app.desktop",
+            "localsend.desktop",
+        ],
+        mode: ShareMode::DirectFile,
+        exec_hint: "localsend",
+    },
+    KnownApp {
         name: "KDE Connect",
         desktop_ids: &[
             "org.kde.kdeconnect.handler.desktop",
@@ -137,8 +147,9 @@ const KNOWN_APPS: &[KnownApp] = &[
     },
 ];
 
-/// Discovers installed shareable applications on the current OS.
-pub fn discover_share_targets() -> Vec<ShareTarget> {
+/// Discovers installed shareable applications on the current OS,
+/// excluding any app names in `hidden_apps`.
+pub fn discover_share_targets(hidden_apps: &[String]) -> Vec<ShareTarget> {
     #[cfg(target_os = "linux")]
     {
         let mut search_dirs: Vec<PathBuf> = vec![
@@ -153,6 +164,9 @@ pub fn discover_share_targets() -> Vec<ShareTarget> {
 
         let mut found = Vec::new();
         for app in KNOWN_APPS {
+            if hidden_apps.iter().any(|h| h.eq_ignore_ascii_case(app.name)) {
+                continue;
+            }
             'id_loop: for &desktop_id in app.desktop_ids {
                 for dir in &search_dirs {
                     if dir.join(desktop_id).exists() {
@@ -190,6 +204,12 @@ pub fn discover_share_targets() -> Vec<ShareTarget> {
                 "telegram",
             ),
             (
+                "LocalSend",
+                PathBuf::from(r"C:\Program Files\LocalSend\localsend_app.exe"),
+                ShareMode::DirectFile,
+                "localsend",
+            ),
+            (
                 "Discord",
                 local.join("Discord/Update.exe"),
                 ShareMode::CopyAndFocus,
@@ -204,6 +224,9 @@ pub fn discover_share_targets() -> Vec<ShareTarget> {
         ];
 
         for (name, exe, mode, hint) in candidates {
+            if hidden_apps.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+                continue;
+            }
             if exe.exists() {
                 found.push(ShareTarget {
                     name: (*name).to_string(),
@@ -218,6 +241,7 @@ pub fn discover_share_targets() -> Vec<ShareTarget> {
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
+        let _ = hidden_apps;
         Vec::new()
     }
 }

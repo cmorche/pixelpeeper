@@ -266,7 +266,7 @@ impl ContextMenu {
             MenuEntry::Item {
                 action: MenuAction::BackToMainMenu,
                 label: "‹ Back".into(),
-                shortcut: "".into(),
+                shortcut: "Right-click hides".into(),
                 checked: false,
                 danger: false,
             },
@@ -407,6 +407,20 @@ impl ContextMenu {
             self.close();
         }
         action
+    }
+
+    pub fn right_click_share_index(&self, cursor: [f32; 2]) -> Option<usize> {
+        if !self.open {
+            return None;
+        }
+        let idx = self.hit_test_index(cursor)?;
+        match self.entries.get(idx)? {
+            MenuEntry::Item {
+                action: MenuAction::ShareTo(target_idx),
+                ..
+            } => Some(*target_idx),
+            _ => None,
+        }
     }
 
     pub fn contains(&self, cursor: [f32; 2]) -> bool {
