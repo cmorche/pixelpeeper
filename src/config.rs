@@ -32,6 +32,9 @@ pub struct Config {
     /// Zoom multiplier per mouse scrollwheel detent.
     pub wheel_zoom_step: f32,
 
+    /// Slideshow advance interval in seconds (toggled via S or right-click menu).
+    pub slideshow_interval_secs: f64,
+
     /// Preferred GPU power profile: "high_performance", "low_power", or "auto".
     pub gpu_preference: String,
 }
@@ -47,6 +50,7 @@ impl Default for Config {
             swipe_threshold_px: 60.0,
             drag_threshold_px: 5.0,
             wheel_zoom_step: 1.15,
+            slideshow_interval_secs: 3.0,
             gpu_preference: "high_performance".to_string(),
         }
     }

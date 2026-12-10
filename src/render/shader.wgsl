@@ -12,12 +12,15 @@ struct Uniforms {
     _pad0: f32,
     _pad1: f32,
     _pad2: f32,
+    // Context menu rectangle in physical screen pixels: (x, y, width, height); width == 0 when closed
+    menu_rect: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var img_tex: texture_2d<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var nearest_sampler: sampler;
+@group(0) @binding(4) var menu_tex: texture_2d<f32>;
 
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
@@ -131,6 +134,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if d < pill_r {
             let alpha = 0.65 * strength * smoothstep(pill_r, pill_r - 2.0, d);
             out_rgb = mix(out_rgb, vec3<f32>(0.95, 0.95, 0.98), alpha * 0.35);
+        }
+    }
+
+    // Composite right-click context menu overlay when open
+    if u.menu_rect.z > 0.5 && u.menu_rect.w > 0.5 {
+        let m_uv = (in.screen_px - u.menu_rect.xy) / u.menu_rect.zw;
+        if m_uv.x >= 0.0 && m_uv.x <= 1.0 && m_uv.y >= 0.0 && m_uv.y <= 1.0 {
+            let m = textureSampleLevel(menu_tex, nearest_sampler, m_uv, 0.0);
+            out_rgb = mix(out_rgb, m.rgb, m.a);
         }
     }
 

@@ -1,3 +1,5 @@
+pub mod menu;
+
 use crate::config::Config;
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
@@ -13,6 +15,7 @@ pub struct ShaderUniforms {
     pub filter_mode: u32,
     pub swipe_progress: f32,
     pub _pad: [f32; 3],
+    pub menu_rect: [f32; 4],
 }
 
 /// Shared hardware-accelerated GPU context (Vulkan preferred, GL fallback)
@@ -120,6 +123,16 @@ impl GpuContext {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
                     count: None,
                 },
             ],

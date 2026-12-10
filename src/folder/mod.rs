@@ -1,4 +1,5 @@
 pub mod dolphin;
+pub mod meta;
 
 use crate::folder::dolphin::{FolderSort, SortOrder, SortRole, resolve_dolphin_sort};
 use std::cmp::Ordering;

@@ -39,6 +39,41 @@ impl DecodedImage {
             byte_size,
         }
     }
+
+    /// Returns a 90-degree clockwise rotated copy of all frames.
+    pub fn rotated_90_cw(&self) -> Self {
+        let new_w = self.height;
+        let new_h = self.width;
+        let mut new_frames = Vec::with_capacity(self.frames.len());
+        let mut total_bytes = 0usize;
+
+        for frame in &self.frames {
+            let mut dst = vec![0u8; (new_w as usize) * (new_h as usize) * 4];
+            let w = self.width as usize;
+            let h = self.height as usize;
+            for y in 0..h {
+                for x in 0..w {
+                    let src_idx = (y * w + x) * 4;
+                    let nx = h - 1 - y;
+                    let ny = x;
+                    let dst_idx = (ny * (new_w as usize) + nx) * 4;
+                    dst[dst_idx..dst_idx + 4].copy_from_slice(&frame.rgba[src_idx..src_idx + 4]);
+                }
+            }
+            total_bytes += dst.len();
+            new_frames.push(DecodedFrame {
+                rgba: dst,
+                delay: frame.delay,
+            });
+        }
+
+        Self {
+            width: new_w,
+            height: new_h,
+            frames: new_frames,
+            byte_size: total_bytes,
+        }
+    }
 }
 
 /// Decodes a static or animated image from disk, applying EXIF orientation automatically.

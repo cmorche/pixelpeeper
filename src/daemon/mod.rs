@@ -1,6 +1,7 @@
 pub mod ipc;
 
 use crate::config::Config;
+use crate::folder::meta::format_file_meta;
 use crate::folder::{FolderListing, scan_folder_for_file};
 use crate::image::cache::{DecodeReady, GlobalImageCache};
 use crate::image::decode::DecodedImage;
@@ -8,7 +9,8 @@ use crate::image::scaler::resize_lanczos3;
 use crate::input::ViewState;
 use crate::input::swipe::{SwipeAction, SwipeRecognizer};
 use crate::platform::clipboard::StackingClipboard;
-use crate::platform::filemanager::reveal_in_file_manager;
+use crate::platform::filemanager::{move_to_trash, reveal_in_file_manager};
+use crate::render::menu::{ContextMenu, MenuAction};
 use crate::render::{GpuContext, ShaderUniforms, compute_window_fit_physical};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -21,7 +23,7 @@ use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 #[derive(Debug)]
 pub enum AppEvent {
@@ -35,7 +37,8 @@ struct GpuSurfaceState {
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     bind_group: Option<wgpu::BindGroup>,
-    _texture: Option<wgpu::Texture>,
+    img_texture: Option<wgpu::Texture>,
+    menu_texture: wgpu::Texture,
     /// True if currently uploaded texture is Lanczos3-prescaled to viewport size.
     uploaded_is_prescaled: bool,
     uploaded_dims: (u32, u32),
@@ -51,6 +54,8 @@ struct ViewerWindow {
     current_image: Option<Arc<DecodedImage>>,
     frame_index: usize,
     next_frame_at: Option<Instant>,
+    slideshow_next_at: Option<Instant>,
+    context_menu: ContextMenu,
     view: ViewState,
     swipe: SwipeRecognizer,
     focused: bool,
@@ -89,6 +94,16 @@ impl ViewerWindow {
         let zoom_pct = (self.view.zoom * 100.0).round() as u32;
 
         let mut title = format!("{name} — [{idx}/{total}] — {zoom_pct}%");
+        if let Some((size_str, mtime_str)) = format_file_meta(path) {
+            if mtime_str.is_empty() {
+                title.push_str(&format!(" — {size_str}"));
+            } else {
+                title.push_str(&format!(" — {size_str} — {mtime_str}"));
+            }
+        }
+        if self.slideshow_next_at.is_some() {
+            title.push_str("  •  [Slideshow]");
+        }
         if let Some((msg, until)) = &self.status_flash {
             if Instant::now() < *until {
                 title.push_str(&format!("  •  {msg}"));
@@ -97,6 +112,54 @@ impl ViewerWindow {
             title.push_str(&format!("  •  [Stacked: {clipboard_count}]"));
         }
         self.window.set_title(&title);
+    }
+
+    fn rebuild_bind_group(&mut self, gpu_ctx: &GpuContext) {
+        let Some(img_tex) = &self.gpu.img_texture else {
+            return;
+        };
+        let img_view = img_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let menu_view = self
+            .gpu
+            .menu_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bind_group = gpu_ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp-frame-bg"),
+            layout: &gpu_ctx.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.gpu.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&img_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&gpu_ctx.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&gpu_ctx.nearest_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&menu_view),
+                },
+            ],
+        });
+        self.gpu.bind_group = Some(bind_group);
+    }
+
+    fn sync_menu_texture(&mut self, gpu_ctx: &GpuContext) {
+        if self.context_menu.open && self.context_menu.dirty {
+            let rgba = self.context_menu.rasterize(self.window.scale_factor());
+            self.gpu.menu_texture =
+                gpu_ctx.upload_rgba_texture(self.context_menu.width, self.context_menu.height, &rgba);
+            self.rebuild_bind_group(gpu_ctx);
+        }
     }
 
     fn upload_current_frame(&mut self, gpu_ctx: &GpuContext, force_full_res: bool) {
@@ -143,34 +206,10 @@ impl ViewerWindow {
             )
         };
 
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = gpu_ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pp-frame-bg"),
-            layout: &gpu_ctx.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.gpu.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&gpu_ctx.linear_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&gpu_ctx.nearest_sampler),
-                },
-            ],
-        });
-
-        self.gpu.bind_group = Some(bind_group);
-        self.gpu._texture = Some(tex);
+        self.gpu.img_texture = Some(tex);
         self.gpu.uploaded_is_prescaled = prescaled;
         self.gpu.uploaded_dims = dims;
+        self.rebuild_bind_group(gpu_ctx);
     }
 
     fn apply_window_fit(&mut self, config: &Config) {
@@ -229,8 +268,21 @@ impl ViewerWindow {
             self.upload_current_frame(gpu_ctx, self.view.zoom >= 0.99);
         }
 
+        self.sync_menu_texture(gpu_ctx);
+
         let Some(bind_group) = &self.gpu.bind_group else {
             return;
+        };
+
+        let menu_rect = if self.context_menu.open {
+            [
+                self.context_menu.pos[0],
+                self.context_menu.pos[1],
+                self.context_menu.width as f32,
+                self.context_menu.height as f32,
+            ]
+        } else {
+            [0.0; 4]
         };
 
         let uniforms = ShaderUniforms {
@@ -241,6 +293,7 @@ impl ViewerWindow {
             filter_mode: self.view.filter_mode(),
             swipe_progress: self.swipe.progress(),
             _pad: [0.0; 3],
+            menu_rect,
         };
         gpu_ctx
             .queue
@@ -444,6 +497,7 @@ impl PixelPeeperApp {
             filter_mode: 0,
             swipe_progress: 0.0,
             _pad: [0.0; 3],
+            menu_rect: [0.0; 4],
         };
         let uniform_buf = gpu_ctx
             .device
@@ -452,6 +506,7 @@ impl PixelPeeperApp {
                 contents: bytemuck::bytes_of(&init_uniforms),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
+        let menu_texture = gpu_ctx.upload_rgba_texture(1, 1, &[0, 0, 0, 0]);
 
         let win_id = window.id();
         let viewer = ViewerWindow {
@@ -462,7 +517,8 @@ impl PixelPeeperApp {
                 pipeline,
                 uniform_buf,
                 bind_group: None,
-                _texture: None,
+                img_texture: None,
+                menu_texture,
                 uploaded_is_prescaled: false,
                 uploaded_dims: (0, 0),
             },
@@ -471,6 +527,8 @@ impl PixelPeeperApp {
             current_image: None,
             frame_index: 0,
             next_frame_at: None,
+            slideshow_next_at: None,
+            context_menu: ContextMenu::new(),
             view: ViewState::new(),
             swipe: SwipeRecognizer::new(self.config.swipe_threshold_px),
             focused: true,
@@ -617,6 +675,167 @@ impl PixelPeeperApp {
             win.upload_current_frame(gpu_ctx, true);
         }
     }
+
+    fn execute_menu_action(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        win_id: WindowId,
+        action: MenuAction,
+    ) {
+        match action {
+            MenuAction::ToggleFullscreen => {
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    if win.window.fullscreen().is_some() {
+                        win.window.set_fullscreen(None);
+                    } else {
+                        win.window
+                            .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    }
+                    win.window.request_redraw();
+                }
+            }
+            MenuAction::ToggleSlideshow => {
+                let interval = Duration::from_secs_f64(self.config.slideshow_interval_secs.max(0.5));
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    if win.slideshow_next_at.is_some() {
+                        win.slideshow_next_at = None;
+                        win.status_flash = Some((
+                            "Slideshow stopped".to_string(),
+                            Instant::now() + Duration::from_millis(1200),
+                        ));
+                    } else {
+                        win.slideshow_next_at = Some(Instant::now() + interval);
+                        win.status_flash = Some((
+                            format!("Slideshow started ({:.0}s)", interval.as_secs_f64()),
+                            Instant::now() + Duration::from_millis(1200),
+                        ));
+                    }
+                    win.update_title(self.clipboard.len());
+                    win.window.request_redraw();
+                }
+            }
+            MenuAction::ToggleFitActual => {
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    let vp = win.viewport_f32();
+                    let img_sz = win.image_size_f32();
+                    if win.view.is_zoomed_in() {
+                        win.view.reset_to_fit(vp, img_sz);
+                    } else {
+                        win.view.zoom = 1.0;
+                        win.view.pan = [0.0, 0.0];
+                    }
+                    win.update_title(self.clipboard.len());
+                    win.window.request_redraw();
+                }
+                self.ensure_full_res_if_zoomed(win_id);
+            }
+            MenuAction::RotateCW => {
+                if let (Some(gpu_ctx), Some(win)) = (&self.gpu, self.windows.get_mut(&win_id)) {
+                    if let Some(img) = &win.current_image {
+                        let rotated = Arc::new(img.rotated_90_cw());
+                        win.current_image = Some(rotated);
+                        win.apply_window_fit(&self.config);
+                        win.upload_current_frame(gpu_ctx, false);
+                        win.update_title(self.clipboard.len());
+                        win.window.request_redraw();
+                    }
+                }
+            }
+            MenuAction::CopyStack => {
+                let path = self.windows.get(&win_id).map(|w| w.current_path().clone());
+                if let Some(p) = path {
+                    match self.clipboard.push_and_copy(&p) {
+                        Ok(count) => {
+                            let msg = if count == 1 {
+                                "Copied (1 image)".to_string()
+                            } else {
+                                format!("Stacked {count} images")
+                            };
+                            if let Some(win) = self.windows.get_mut(&win_id) {
+                                win.status_flash = Some((
+                                    msg,
+                                    Instant::now() + Duration::from_millis(1500),
+                                ));
+                                win.update_title(count);
+                                win.window.request_redraw();
+                            }
+                        }
+                        Err(e) => log::warn!("{e}"),
+                    }
+                }
+            }
+            MenuAction::ClearStack => {
+                self.clipboard.clear();
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    win.status_flash = Some((
+                        "Clipboard stack cleared".to_string(),
+                        Instant::now() + Duration::from_millis(1400),
+                    ));
+                    win.update_title(0);
+                    win.window.request_redraw();
+                }
+            }
+            MenuAction::RevealInExplorer => {
+                if let Some(win) = self.windows.get(&win_id) {
+                    reveal_in_file_manager(win.current_path().clone());
+                }
+            }
+            MenuAction::MoveToTrash => {
+                let path_opt = self.windows.get(&win_id).map(|w| w.current_path().clone());
+                if let Some(path) = path_opt {
+                    match move_to_trash(&path) {
+                        Ok(()) => {
+                            let should_close = if let Some(win) = self.windows.get_mut(&win_id) {
+                                win.folder.files.remove(win.folder.current_index);
+                                if win.folder.files.is_empty() {
+                                    true
+                                } else {
+                                    if win.folder.current_index >= win.folder.files.len() {
+                                        win.folder.current_index = 0;
+                                    }
+                                    win.status_flash = Some((
+                                        "Moved to Trash".to_string(),
+                                        Instant::now() + Duration::from_millis(1400),
+                                    ));
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if should_close {
+                                self.windows.remove(&win_id);
+                                self.sync_cache_pins();
+                                if self.windows.is_empty() {
+                                    self.gpu = None;
+                                    event_loop.exit();
+                                }
+                            } else {
+                                self.load_and_precache(win_id);
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("{e}");
+                            if let Some(win) = self.windows.get_mut(&win_id) {
+                                win.status_flash = Some((
+                                    "Trash failed".to_string(),
+                                    Instant::now() + Duration::from_millis(1500),
+                                ));
+                                win.update_title(self.clipboard.len());
+                            }
+                        }
+                    }
+                }
+            }
+            MenuAction::CloseWindow => {
+                self.windows.remove(&win_id);
+                self.sync_cache_pins();
+                if self.windows.is_empty() {
+                    self.gpu = None;
+                    event_loop.exit();
+                }
+            }
+        }
+    }
 }
 
 impl ApplicationHandler<AppEvent> for PixelPeeperApp {
@@ -743,12 +962,47 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
 
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) => {
-                        self.windows.remove(&window_id);
-                        self.sync_cache_pins();
-                        if self.windows.is_empty() {
-                            self.gpu = None;
-                            event_loop.exit();
+                        let closed_menu = if let Some(win) = self.windows.get_mut(&window_id) {
+                            if win.context_menu.open {
+                                win.context_menu.close();
+                                win.window.request_redraw();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !closed_menu {
+                            self.execute_menu_action(event_loop, window_id, MenuAction::CloseWindow);
                         }
+                    }
+                    Key::Named(NamedKey::F11) => {
+                        self.execute_menu_action(
+                            event_loop,
+                            window_id,
+                            MenuAction::ToggleFullscreen,
+                        );
+                    }
+                    Key::Character("f") | Key::Character("F") if !ctrl => {
+                        self.execute_menu_action(
+                            event_loop,
+                            window_id,
+                            MenuAction::ToggleFullscreen,
+                        );
+                    }
+                    Key::Character("s") | Key::Character("S") if !ctrl => {
+                        self.execute_menu_action(
+                            event_loop,
+                            window_id,
+                            MenuAction::ToggleSlideshow,
+                        );
+                    }
+                    Key::Character("r") | Key::Character("R") if !ctrl => {
+                        self.execute_menu_action(event_loop, window_id, MenuAction::RotateCW);
+                    }
+                    Key::Named(NamedKey::Delete) => {
+                        self.execute_menu_action(event_loop, window_id, MenuAction::MoveToTrash);
                     }
                     Key::Named(NamedKey::Space) | Key::Named(NamedKey::ArrowRight) => {
                         self.step_image(window_id, 1);
@@ -757,56 +1011,24 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                         self.step_image(window_id, -1);
                     }
                     Key::Character("l") | Key::Character("L") if !ctrl => {
-                        if let Some(win) = self.windows.get(&window_id) {
-                            reveal_in_file_manager(win.current_path().clone());
-                        }
+                        self.execute_menu_action(
+                            event_loop,
+                            window_id,
+                            MenuAction::RevealInExplorer,
+                        );
                     }
                     Key::Character("c") | Key::Character("C") if ctrl && shift => {
-                        self.clipboard.clear();
-                        if let Some(win) = self.windows.get_mut(&window_id) {
-                            win.status_flash = Some((
-                                "Clipboard stack cleared".to_string(),
-                                Instant::now() + Duration::from_millis(1400),
-                            ));
-                            win.update_title(0);
-                        }
+                        self.execute_menu_action(event_loop, window_id, MenuAction::ClearStack);
                     }
                     Key::Character("c") | Key::Character("C") if ctrl => {
-                        let path = self.windows.get(&window_id).map(|w| w.current_path().clone());
-                        if let Some(p) = path {
-                            match self.clipboard.push_and_copy(&p) {
-                                Ok(count) => {
-                                    let msg = if count == 1 {
-                                        "Copied (1 image)".to_string()
-                                    } else {
-                                        format!("Stacked {count} images")
-                                    };
-                                    if let Some(win) = self.windows.get_mut(&window_id) {
-                                        win.status_flash = Some((
-                                            msg,
-                                            Instant::now() + Duration::from_millis(1500),
-                                        ));
-                                        win.update_title(count);
-                                    }
-                                }
-                                Err(e) => log::warn!("{e}"),
-                            }
-                        }
+                        self.execute_menu_action(event_loop, window_id, MenuAction::CopyStack);
                     }
                     Key::Character("0") => {
-                        if let Some(win) = self.windows.get_mut(&window_id) {
-                            let vp = win.viewport_f32();
-                            let img_sz = win.image_size_f32();
-                            if win.view.is_zoomed_in() {
-                                win.view.reset_to_fit(vp, img_sz);
-                            } else {
-                                win.view.zoom = 1.0;
-                                win.view.pan = [0.0, 0.0];
-                            }
-                            win.update_title(self.clipboard.len());
-                            win.window.request_redraw();
-                        }
-                        self.ensure_full_res_if_zoomed(window_id);
+                        self.execute_menu_action(
+                            event_loop,
+                            window_id,
+                            MenuAction::ToggleFitActual,
+                        );
                     }
                     _ => {}
                 }
@@ -816,6 +1038,13 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                 if let Some(win) = self.windows.get_mut(&window_id) {
                     let pos = [position.x as f32, position.y as f32];
                     win.view.cursor_pos = pos;
+
+                    if win.context_menu.open {
+                        if win.context_menu.update_hover(pos) {
+                            win.window.request_redraw();
+                        }
+                        return;
+                    }
 
                     if let Some(origin) = win.view.press_origin {
                         let dx = pos[0] - origin[0];
@@ -846,35 +1075,79 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
             }
 
             WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    let vp = win.viewport_f32();
+                    let scale = win.window.scale_factor();
+                    let is_fs = win.window.fullscreen().is_some();
+                    let is_ss = win.slideshow_next_at.is_some();
+                    let is_zoomed = win.view.is_zoomed_in();
+                    win.context_menu.open_at(
+                        win.view.cursor_pos,
+                        vp,
+                        scale,
+                        is_fs,
+                        is_ss,
+                        is_zoomed,
+                        self.clipboard.len(),
+                    );
+                    win.view.press_origin = None;
+                    win.view.dragged = false;
+                    win.window.request_redraw();
+                }
+            }
+
+            WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
             } => {
                 let mut click_step: isize = 0;
+                let mut menu_action: Option<MenuAction> = None;
+
                 if let Some(win) = self.windows.get_mut(&window_id) {
-                    match state {
-                        ElementState::Pressed => {
-                            win.view.press_origin = Some(win.view.cursor_pos);
-                            win.view.last_drag_pos = Some(win.view.cursor_pos);
-                            win.view.dragged = false;
-                        }
-                        ElementState::Released => {
-                            if win.view.press_origin.is_some() && !win.view.dragged {
-                                let vp_w = win.viewport_f32()[0];
-                                // Left half click -> previous image; right half click -> next image
-                                click_step = if win.view.cursor_pos[0] < vp_w * 0.5 {
-                                    -1
-                                } else {
-                                    1
-                                };
+                    if win.context_menu.open {
+                        if state == ElementState::Pressed {
+                            if win.context_menu.contains(win.view.cursor_pos) {
+                                menu_action = win.context_menu.click(win.view.cursor_pos);
+                            } else {
+                                win.context_menu.close();
                             }
-                            win.view.press_origin = None;
-                            win.view.last_drag_pos = None;
-                            win.view.dragged = false;
+                            win.window.request_redraw();
+                        }
+                        win.view.press_origin = None;
+                        win.view.last_drag_pos = None;
+                        win.view.dragged = false;
+                    } else {
+                        match state {
+                            ElementState::Pressed => {
+                                win.view.press_origin = Some(win.view.cursor_pos);
+                                win.view.last_drag_pos = Some(win.view.cursor_pos);
+                                win.view.dragged = false;
+                            }
+                            ElementState::Released => {
+                                if win.view.press_origin.is_some() && !win.view.dragged {
+                                    let vp_w = win.viewport_f32()[0];
+                                    // Left half click -> previous image; right half click -> next image
+                                    click_step = if win.view.cursor_pos[0] < vp_w * 0.5 {
+                                        -1
+                                    } else {
+                                        1
+                                    };
+                                }
+                                win.view.press_origin = None;
+                                win.view.last_drag_pos = None;
+                                win.view.dragged = false;
+                            }
                         }
                     }
                 }
-                if click_step != 0 {
+                if let Some(action) = menu_action {
+                    self.execute_menu_action(event_loop, window_id, action);
+                } else if click_step != 0 {
                     self.step_image(window_id, click_step);
                 }
             }
@@ -961,8 +1234,11 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let mut earliest_wake: Option<Instant> = None;
+        let mut slideshow_advance: Vec<WindowId> = Vec::new();
+        let slideshow_interval =
+            Duration::from_secs_f64(self.config.slideshow_interval_secs.max(0.5));
 
-        for win in self.windows.values_mut() {
+        for (&win_id, win) in self.windows.iter_mut() {
             // Clear expired transient status flash in titlebar
             if let Some((_, until)) = &win.status_flash {
                 if now >= *until {
@@ -972,6 +1248,24 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                     earliest_wake = Some(match earliest_wake {
                         Some(e) => e.min(*until),
                         None => *until,
+                    });
+                }
+            }
+
+            // Advance slideshow timer if enabled
+            if let Some(next_slide) = win.slideshow_next_at {
+                if now >= next_slide {
+                    let next = now + slideshow_interval;
+                    win.slideshow_next_at = Some(next);
+                    slideshow_advance.push(win_id);
+                    earliest_wake = Some(match earliest_wake {
+                        Some(e) => e.min(next),
+                        None => next,
+                    });
+                } else {
+                    earliest_wake = Some(match earliest_wake {
+                        Some(e) => e.min(next_slide),
+                        None => next_slide,
                     });
                 }
             }
@@ -1002,6 +1296,10 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                     }
                 }
             }
+        }
+
+        for win_id in slideshow_advance {
+            self.step_image(win_id, 1);
         }
 
         if let Some(wake) = earliest_wake {
