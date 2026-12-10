@@ -36,12 +36,14 @@ sort matching, looping GIF/WebP animations, and stacking Ctrl+C clipboard.
 %install
 install -Dm755 "${BIN}" %{buildroot}/usr/bin/pixelpeeper
 install -Dm644 "${ROOT}/pixelpeeper.desktop" %{buildroot}/usr/share/applications/pixelpeeper.desktop
+install -Dm644 "${ROOT}/assets/pixelpeeper.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/pixelpeeper.svg
 install -Dm644 "${ROOT}/LICENSE" %{buildroot}/usr/share/licenses/pixelpeeper/LICENSE
 install -Dm644 "${ROOT}/README.md" %{buildroot}/usr/share/doc/pixelpeeper/README.md
 
 %files
 /usr/bin/pixelpeeper
 /usr/share/applications/pixelpeeper.desktop
+/usr/share/icons/hicolor/scalable/apps/pixelpeeper.svg
 /usr/share/licenses/pixelpeeper/LICENSE
 /usr/share/doc/pixelpeeper/README.md
 EOF
@@ -54,11 +56,13 @@ fi
 DEBDIR="$DIST/deb"
 mkdir -p "$DEBDIR/data/usr/bin" \
          "$DEBDIR/data/usr/share/applications" \
+         "$DEBDIR/data/usr/share/icons/hicolor/scalable/apps" \
          "$DEBDIR/data/usr/share/doc/pixelpeeper" \
          "$DEBDIR/control"
 
 install -m755 "$BIN" "$DEBDIR/data/usr/bin/pixelpeeper"
 install -m644 "$ROOT/pixelpeeper.desktop" "$DEBDIR/data/usr/share/applications/pixelpeeper.desktop"
+install -m644 "$ROOT/assets/pixelpeeper.svg" "$DEBDIR/data/usr/share/icons/hicolor/scalable/apps/pixelpeeper.svg"
 install -m644 "$ROOT/LICENSE" "$DEBDIR/data/usr/share/doc/pixelpeeper/copyright"
 install -m644 "$ROOT/README.md" "$DEBDIR/data/usr/share/doc/pixelpeeper/README.md"
 
@@ -101,14 +105,7 @@ APPDIR="$DIST/AppDir"
 mkdir -p "$APPDIR/usr/bin"
 install -m755 "$BIN" "$APPDIR/usr/bin/pixelpeeper"
 cp "$ROOT/pixelpeeper.desktop" "$APPDIR/pixelpeeper.desktop"
-cat > "$APPDIR/pixelpeeper.svg" <<'SVG'
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#101824"/>
-  <rect x="10" y="14" width="44" height="36" rx="4" fill="none" stroke="#3ef3c2" stroke-width="3.5"/>
-  <circle cx="24" cy="26" r="4.5" fill="#3ef3c2"/>
-  <path d="M13 46 L27 32 L37 41 L44 34 L51 46 Z" fill="#3ef3c2" opacity="0.85"/>
-</svg>
-SVG
+cp "$ROOT/assets/pixelpeeper.svg" "$APPDIR/pixelpeeper.svg"
 sed -i 's/^Icon=.*/Icon=pixelpeeper/' "$APPDIR/pixelpeeper.desktop"
 cat > "$APPDIR/AppRun" <<'APPRUN'
 #!/usr/bin/env sh
