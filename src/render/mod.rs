@@ -32,9 +32,14 @@ pub struct GpuContext {
 
 impl GpuContext {
     pub fn new(config: &Config, first_window: Arc<Window>) -> Result<(Self, wgpu::Surface<'static>), String> {
+        #[cfg(target_os = "windows")]
+        let backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        #[cfg(not(target_os = "windows"))]
+        let backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            // Enable Vulkan (AMD RADV, NVIDIA Vulkan/NVK, Intel ANV) + OpenGL/GLES fallback
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            // Enable Vulkan (AMD RADV, NVIDIA Vulkan/NVK, Intel ANV), DX12 on Windows, + OpenGL/GLES fallback
+            backends,
             ..Default::default()
         });
 

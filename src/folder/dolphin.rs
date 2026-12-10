@@ -32,10 +32,16 @@ impl Default for FolderSort {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_xattr_view_props(dir: &Path) -> Option<FolderSort> {
     let raw = xattr::get(dir, "user.kde.fm.viewproperties#1").ok()??;
     let text = std::str::from_utf8(&raw).ok()?;
     parse_dolphin_view_props(text)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_xattr_view_props(_dir: &Path) -> Option<FolderSort> {
+    None
 }
 
 fn read_dot_directory_props(dir: &Path) -> Option<FolderSort> {

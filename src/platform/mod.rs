@@ -17,6 +17,7 @@ const URI_PATH_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'{')
     .add(b'}');
 
+#[allow(dead_code)]
 pub fn path_to_file_uri(path: &Path) -> String {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let raw = abs.to_string_lossy();
