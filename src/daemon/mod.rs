@@ -13,6 +13,7 @@ use crate::platform::filemanager::{
     DeletedRecord, move_to_trash, restore_from_trash, reveal_in_file_manager,
 };
 use crate::platform::share::{ShareMode, ShareTarget, discover_share_targets, launch_share_target};
+use crate::platform::wayland_pinch::{PinchListenerHandle, spawn_wayland_pinch_listener};
 use crate::render::menu::{ConfirmDialog, ContextMenu, DialogOutcome, MenuAction};
 use crate::render::{GpuContext, ShaderUniforms, compute_window_fit_physical};
 use std::collections::{HashMap, HashSet};
@@ -24,7 +25,7 @@ use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 #[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowAttributesExtWayland;
@@ -51,6 +52,7 @@ fn load_embedded_window_icon() -> Option<Icon> {
 pub enum AppEvent {
     OpenPaths(Vec<PathBuf>),
     ImageDecoded(DecodeReady),
+    PinchZoom(f32),
 }
 
 struct GpuSurfaceState {
@@ -404,6 +406,8 @@ pub struct PixelPeeperApp {
     share_targets: Vec<ShareTarget>,
     skip_delete_confirm: bool,
     undo_stack: Vec<DeletedRecord>,
+    proxy: EventLoopProxy<AppEvent>,
+    pinch_handle: Option<PinchListenerHandle>,
 }
 
 impl PixelPeeperApp {
@@ -438,6 +442,8 @@ impl PixelPeeperApp {
             share_targets,
             skip_delete_confirm: false,
             undo_stack: Vec::new(),
+            proxy,
+            pinch_handle: None,
         };
 
         let res = event_loop
@@ -491,6 +497,13 @@ impl PixelPeeperApp {
                 return;
             }
         };
+
+        if self.pinch_handle.is_none() {
+            let pinch_proxy = self.proxy.clone();
+            self.pinch_handle = spawn_wayland_pinch_listener(&window, move |factor| {
+                let _ = pinch_proxy.send_event(AppEvent::PinchZoom(factor));
+            });
+        }
 
         let surface = if let Some(gpu) = &self.gpu {
             match gpu.instance.create_surface(Arc::clone(&window)) {
@@ -1030,6 +1043,24 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
             AppEvent::OpenPaths(paths) => {
                 for p in paths {
                     self.open_window(event_loop, p);
+                }
+            }
+            AppEvent::PinchZoom(factor) => {
+                let target_id = self
+                    .windows
+                    .iter()
+                    .find(|(_, w)| w.focused)
+                    .or_else(|| self.windows.iter().next())
+                    .map(|(id, _)| *id);
+                if let Some(win_id) = target_id {
+                    if let Some(win) = self.windows.get_mut(&win_id) {
+                        let vp = win.viewport_f32();
+                        let img_sz = win.image_size_f32();
+                        win.view.zoom_at_cursor(factor, vp, img_sz);
+                        win.update_title(self.clipboard.len());
+                        win.window.request_redraw();
+                    }
+                    self.ensure_full_res_if_zoomed(win_id);
                 }
             }
             AppEvent::ImageDecoded(ready) => {
@@ -1612,6 +1643,9 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(h) = self.pinch_handle.take() {
+            h.stop();
+        }
         // Destroy all wgpu surfaces and the GPU instance (Vulkan/EGL) BEFORE winit tears down
         // the Wayland wl_display, preventing SIGSEGV in Mesa's dri2_teardown_wayland/eglTerminate.
         self.windows.clear();

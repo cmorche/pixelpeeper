@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod filemanager;
 pub mod share;
+pub mod wayland_pinch;
 
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use std::path::Path;
