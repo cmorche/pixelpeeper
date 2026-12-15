@@ -63,13 +63,55 @@ impl StackingClipboard {
             ];
 
             if self.stack.len() == 1 {
-                if let Some(ext) = self.stack[0].extension().and_then(|e| e.to_str()) {
-                    if ext.eq_ignore_ascii_case("png") {
-                        if let Ok(bytes) = std::fs::read(&self.stack[0]) {
+                let p = &self.stack[0];
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+
+                if ext == "png" {
+                    if let Ok(bytes) = std::fs::read(p) {
+                        sources.push(MimeSource {
+                            source: Source::Bytes(bytes.into_boxed_slice()),
+                            mime_type: MimeType::Specific("image/png".to_string()),
+                        });
+                    }
+                } else {
+                    // Offer native image/jpeg if JPEG, AND always offer image/png so
+                    // Signal (Flatpak/Electron), Discord, browsers, and editors paste cleanly.
+                    if ext == "jpg" || ext == "jpeg" {
+                        if let Ok(bytes) = std::fs::read(p) {
                             sources.push(MimeSource {
                                 source: Source::Bytes(bytes.into_boxed_slice()),
-                                mime_type: MimeType::Specific("image/png".to_string()),
+                                mime_type: MimeType::Specific("image/jpeg".to_string()),
                             });
+                        }
+                    }
+                    if let Ok(decoded) =
+                        crate::image::decode::decode_image_file(p, 16 * 1024 * 1024)
+                    {
+                        if let Some(frame) = decoded.frames.first() {
+                            let mut png_bytes = Vec::new();
+                            let encoder = ::image::codecs::png::PngEncoder::new_with_quality(
+                                &mut png_bytes,
+                                ::image::codecs::png::CompressionType::Fast,
+                                ::image::codecs::png::FilterType::Adaptive,
+                            );
+                            if ::image::ImageEncoder::write_image(
+                                encoder,
+                                &frame.rgba,
+                                decoded.width,
+                                decoded.height,
+                                ::image::ExtendedColorType::Rgba8,
+                            )
+                            .is_ok()
+                            {
+                                sources.push(MimeSource {
+                                    source: Source::Bytes(png_bytes.into_boxed_slice()),
+                                    mime_type: MimeType::Specific("image/png".to_string()),
+                                });
+                            }
                         }
                     }
                 }
