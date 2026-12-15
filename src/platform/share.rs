@@ -14,6 +14,7 @@ pub enum ShareMode {
 pub struct ShareTarget {
     pub name: String,
     pub desktop_id: String,
+    pub desktop_path: PathBuf,
     pub mode: ShareMode,
     #[allow(dead_code)]
     pub exec_hint: String,
@@ -169,10 +170,12 @@ pub fn discover_share_targets(hidden_apps: &[String]) -> Vec<ShareTarget> {
             }
             'id_loop: for &desktop_id in app.desktop_ids {
                 for dir in &search_dirs {
-                    if dir.join(desktop_id).exists() {
+                    let full_path = dir.join(desktop_id);
+                    if full_path.exists() {
                         found.push(ShareTarget {
                             name: app.name.to_string(),
                             desktop_id: desktop_id.to_string(),
+                            desktop_path: full_path,
                             mode: app.mode,
                             exec_hint: app.exec_hint.to_string(),
                         });
@@ -231,6 +234,7 @@ pub fn discover_share_targets(hidden_apps: &[String]) -> Vec<ShareTarget> {
                 found.push(ShareTarget {
                     name: (*name).to_string(),
                     desktop_id: exe.to_string_lossy().to_string(),
+                    desktop_path: exe.clone(),
                     mode: *mode,
                     exec_hint: (*hint).to_string(),
                 });
@@ -265,7 +269,7 @@ pub fn launch_share_target(target: ShareTarget, image_path: PathBuf) {
 
 #[cfg(target_os = "linux")]
 fn launch_linux(target: &ShareTarget, image_path: &Path) {
-    // Special-case apps with dedicated send-file flags
+    // 1. Special-case apps with dedicated send-file flags
     if target.exec_hint == "telegram" {
         if Command::new("telegram-desktop")
             .arg("-sendpath")
@@ -306,23 +310,42 @@ fn launch_linux(target: &ShareTarget, image_path: &Path) {
         }
     }
 
-    // Standard desktop launch (with file arg for DirectFile apps, or focus-only for CopyAndFocus)
-    let mut cmd = Command::new("gtk-launch");
-    cmd.arg(&target.desktop_id);
-    if target.mode == ShareMode::DirectFile {
-        cmd.arg(image_path);
-    }
-    if cmd.spawn().is_ok() {
-        return;
+    // 2. If it's a Flatpak exported .desktop file, launch directly with `flatpak run <app_id>`
+    let path_str = target.desktop_path.to_string_lossy();
+    if path_str.contains("/flatpak/exports/share/applications/") {
+        let app_id = target
+            .desktop_id
+            .strip_suffix(".desktop")
+            .unwrap_or(&target.desktop_id);
+        let mut cmd = Command::new("flatpak");
+        cmd.arg("run").arg(app_id);
+        if target.mode == ShareMode::DirectFile {
+            cmd.arg(image_path);
+        }
+        if cmd.spawn().is_ok() {
+            return;
+        }
     }
 
-    // Fallback to KDE kioclient
+    // 3. Standard `gio launch <full_desktop_path> [file]` (reliable on Fedora & KDE Plasma)
+    let mut gio = Command::new("gio");
+    gio.arg("launch").arg(&target.desktop_path);
+    if target.mode == ShareMode::DirectFile {
+        gio.arg(image_path);
+    }
+    if let Ok(status) = gio.status() {
+        if status.success() {
+            return;
+        }
+    }
+
+    // 4. Fallback to KDE `kioclient exec <full_desktop_path>`
     let mut kio = Command::new("kioclient");
     kio.arg("exec");
     if target.mode == ShareMode::DirectFile {
         kio.arg(image_path);
     } else {
-        kio.arg(format!("applications:{}", target.desktop_id));
+        kio.arg(&target.desktop_path);
     }
     let _ = kio.spawn();
 }
