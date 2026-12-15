@@ -18,16 +18,23 @@ use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
 
-/// Handle that cleanly stops the Wayland pinch listener thread before `wl_display` closes.
+/// Handle that cleanly stops and joins the Wayland pinch listener thread before `wl_display` closes.
 pub struct PinchListenerHandle {
     #[cfg(target_os = "linux")]
     stop: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    join_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl PinchListenerHandle {
-    pub fn stop(&self) {
+    pub fn stop(&mut self) {
         #[cfg(target_os = "linux")]
-        self.stop.store(true, Ordering::Relaxed);
+        {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(jh) = self.join_handle.take() {
+                let _ = jh.join();
+            }
+        }
     }
 }
 
@@ -182,7 +189,7 @@ pub fn spawn_wayland_pinch_listener(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
 
-    let _ = thread::Builder::new()
+    let join_handle = thread::Builder::new()
         .name("pp-wl-pinch".to_string())
         .spawn(move || {
             let backend = unsafe { Backend::from_foreign_display(display_addr as *mut _) };
@@ -212,11 +219,17 @@ pub fn spawn_wayland_pinch_listener(
                 }
                 let _ = conn.flush();
                 // Sleep briefly; winit's main thread reads from wl_display and populates our queue
-                thread::sleep(Duration::from_millis(12));
+                thread::sleep(Duration::from_millis(5));
             }
-        });
+            // Drop all Wayland proxies explicitly before this thread exits and winit closes wl_display
+            drop(state);
+            drop(_registry);
+            drop(queue);
+            drop(conn);
+        })
+        .ok();
 
-    Some(PinchListenerHandle { stop })
+    Some(PinchListenerHandle { stop, join_handle })
 }
 
 #[cfg(not(target_os = "linux"))]

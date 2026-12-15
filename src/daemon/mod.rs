@@ -967,6 +967,9 @@ impl PixelPeeperApp {
                 self.windows.remove(&win_id);
                 self.sync_cache_pins();
                 if self.windows.is_empty() {
+                    if let Some(mut h) = self.pinch_handle.take() {
+                        h.stop();
+                    }
                     self.gpu = None;
                     event_loop.exit();
                 }
@@ -1097,6 +1100,9 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                 self.windows.remove(&window_id);
                 self.sync_cache_pins();
                 if self.windows.is_empty() {
+                    if let Some(mut h) = self.pinch_handle.take() {
+                        h.stop();
+                    }
                     self.gpu = None;
                     event_loop.exit();
                 }
@@ -1643,7 +1649,7 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(h) = self.pinch_handle.take() {
+        if let Some(mut h) = self.pinch_handle.take() {
             h.stop();
         }
         // Destroy all wgpu surfaces and the GPU instance (Vulkan/EGL) BEFORE winit tears down
