@@ -47,82 +47,44 @@ impl StackingClipboard {
 
         #[cfg(target_os = "linux")]
         {
-            let uris: Vec<String> = self.stack.iter().map(|p| path_to_file_uri(p)).collect();
-            let uri_list = format!("{}\r\n", uris.join("\r\n"));
-            let gnome_copied = format!("copy\n{}", uris.join("\n"));
-
-            let mut sources = vec![
-                MimeSource {
-                    source: Source::Bytes(uri_list.as_bytes().to_vec().into_boxed_slice()),
-                    mime_type: MimeType::Specific("text/uri-list".to_string()),
-                },
-                MimeSource {
-                    source: Source::Bytes(gnome_copied.as_bytes().to_vec().into_boxed_slice()),
-                    mime_type: MimeType::Specific("x-special/gnome-copied-files".to_string()),
-                },
-            ];
-
             if self.stack.len() == 1 {
-                let p = &self.stack[0];
-                let ext = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                // Single-image copy: publish ONLY `image/png` (no `text/uri-list`) so
+                // sandboxed Flatpak/Electron apps like Signal read the raw PNG stream
+                // instead of failing on host `file://` paths ("Unable to load selected attachment").
+                let png_bytes = encode_path_as_png(&self.stack[0])?;
+                let sources = vec![MimeSource {
+                    source: Source::Bytes(png_bytes.into_boxed_slice()),
+                    mime_type: MimeType::Specific("image/png".to_string()),
+                }];
+                let mut opts = Options::new();
+                opts.foreground(false);
+                opts.copy_multi(sources)
+                    .map_err(|e| format!("Wayland clipboard copy failed: {e}"))?;
+                self.last_published_uri_list = Some("__SINGLE_PNG__".to_string());
+            } else {
+                // Multi-image stack (2+ Ctrl+C presses): publish full URI batch for file pasting
+                let uris: Vec<String> = self.stack.iter().map(|p| path_to_file_uri(p)).collect();
+                let uri_list = format!("{}\r\n", uris.join("\r\n"));
+                let gnome_copied = format!("copy\n{}", uris.join("\n"));
 
-                if ext == "png" {
-                    if let Ok(bytes) = std::fs::read(p) {
-                        sources.push(MimeSource {
-                            source: Source::Bytes(bytes.into_boxed_slice()),
-                            mime_type: MimeType::Specific("image/png".to_string()),
-                        });
-                    }
-                } else {
-                    // Offer native image/jpeg if JPEG, AND always offer image/png so
-                    // Signal (Flatpak/Electron), Discord, browsers, and editors paste cleanly.
-                    if ext == "jpg" || ext == "jpeg" {
-                        if let Ok(bytes) = std::fs::read(p) {
-                            sources.push(MimeSource {
-                                source: Source::Bytes(bytes.into_boxed_slice()),
-                                mime_type: MimeType::Specific("image/jpeg".to_string()),
-                            });
-                        }
-                    }
-                    if let Ok(decoded) =
-                        crate::image::decode::decode_image_file(p, 16 * 1024 * 1024)
-                    {
-                        if let Some(frame) = decoded.frames.first() {
-                            let mut png_bytes = Vec::new();
-                            let encoder = ::image::codecs::png::PngEncoder::new_with_quality(
-                                &mut png_bytes,
-                                ::image::codecs::png::CompressionType::Fast,
-                                ::image::codecs::png::FilterType::Adaptive,
-                            );
-                            if ::image::ImageEncoder::write_image(
-                                encoder,
-                                &frame.rgba,
-                                decoded.width,
-                                decoded.height,
-                                ::image::ExtendedColorType::Rgba8,
-                            )
-                            .is_ok()
-                            {
-                                sources.push(MimeSource {
-                                    source: Source::Bytes(png_bytes.into_boxed_slice()),
-                                    mime_type: MimeType::Specific("image/png".to_string()),
-                                });
-                            }
-                        }
-                    }
-                }
+                let sources = vec![
+                    MimeSource {
+                        source: Source::Bytes(uri_list.as_bytes().to_vec().into_boxed_slice()),
+                        mime_type: MimeType::Specific("text/uri-list".to_string()),
+                    },
+                    MimeSource {
+                        source: Source::Bytes(gnome_copied.as_bytes().to_vec().into_boxed_slice()),
+                        mime_type: MimeType::Specific("x-special/gnome-copied-files".to_string()),
+                    },
+                ];
+
+                let mut opts = Options::new();
+                opts.foreground(false);
+                opts.copy_multi(sources)
+                    .map_err(|e| format!("Wayland clipboard copy failed: {e}"))?;
+
+                self.last_published_uri_list = Some(uri_list);
             }
-
-            let mut opts = Options::new();
-            opts.foreground(false);
-            opts.copy_multi(sources)
-                .map_err(|e| format!("Wayland clipboard copy failed: {e}"))?;
-
-            self.last_published_uri_list = Some(uri_list);
         }
 
         #[cfg(target_os = "windows")]
@@ -183,6 +145,15 @@ impl StackingClipboard {
         let Some(expected) = &self.last_published_uri_list else {
             return false;
         };
+        if expected == "__SINGLE_PNG__" {
+            // Check if system clipboard still offers image/png (and not plain text from another app)
+            return get_contents(
+                ClipboardType::Regular,
+                Seat::Unspecified,
+                PasteMimeType::Specific("image/png"),
+            )
+            .is_ok();
+        }
         let Ok((mut pipe, _)) = get_contents(
             ClipboardType::Regular,
             Seat::Unspecified,
@@ -201,4 +172,36 @@ impl StackingClipboard {
     fn system_clipboard_matches_ours(&self) -> bool {
         self.last_published_uri_list.is_some()
     }
+}
+
+#[cfg(target_os = "linux")]
+fn encode_path_as_png(path: &Path) -> Result<Vec<u8>, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "png" {
+        return std::fs::read(path).map_err(|e| format!("Failed to read PNG: {e}"));
+    }
+    let decoded = crate::image::decode::decode_image_file(path, 16 * 1024 * 1024)?;
+    let frame = decoded
+        .frames
+        .first()
+        .ok_or_else(|| "Image has no frames".to_string())?;
+    let mut png_bytes = Vec::new();
+    let encoder = ::image::codecs::png::PngEncoder::new_with_quality(
+        &mut png_bytes,
+        ::image::codecs::png::CompressionType::Fast,
+        ::image::codecs::png::FilterType::Adaptive,
+    );
+    ::image::ImageEncoder::write_image(
+        encoder,
+        &frame.rgba,
+        decoded.width,
+        decoded.height,
+        ::image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|e| format!("Failed to encode PNG for clipboard: {e}"))?;
+    Ok(png_bytes)
 }
