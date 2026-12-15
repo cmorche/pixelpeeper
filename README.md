@@ -5,7 +5,7 @@ A fast, minimalist, hardware-accelerated image viewer for **Fedora / Wayland** (
 ## Features
 
 - **Instant Launch & Low-Memory Multi-Window Daemon:** First invocation starts a lightweight daemon (`$XDG_RUNTIME_DIR/pixelpeeper.sock`); every subsequent image opens as an independent window in `<2 ms` sharing one GPU context and thread pool.
-- **Hard Global Memory Budget:** Enforces a configurable **1.5 GB** LRU ceiling across all open windows (`~/.config/pixelpeeper/config.toml`), evicting lookahead caches and downsampling unfocused background windows before exceeding the cap.
+- **Hard Global Memory Budget:** Enforces a configurable **768 MB** LRU ceiling across all open windows (`~/.config/pixelpeeper/config.toml`), evicting lookahead caches and downsampling unfocused background windows before exceeding the cap.
 - **Full Hardware Acceleration (AMD, NVIDIA, Intel):**
   - **GPU:** `wgpu` targeting **Vulkan** (`AMD RADV`, `NVIDIA Vulkan/NVK`, `Intel ANV`) with automatic **OpenGL/GLES** fallback.
   - **CPU SIMD:** Runtime-dispatched **AVX-512 / AVX2 / SSE4.1** Lanczos3 downscaling (`fast_image_resize`) and SIMD JPEG decoding (`zune-jpeg`).
@@ -44,7 +44,7 @@ update-desktop-database ~/.local/share/applications
 Optional configuration at `~/.config/pixelpeeper/config.toml`:
 
 ```toml
-max_memory_mb = 1536
+max_memory_mb = 768
 precache_ahead = 5
 precache_behind = 1
 max_screen_fraction = 0.90

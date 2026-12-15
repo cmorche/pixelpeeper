@@ -7,7 +7,7 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Config {
     /// Hard global memory cap in megabytes across all open windows & caches.
-    /// Default: 1536 MB (1.5 GB).
+    /// Default: 768 MB.
     pub max_memory_mb: usize,
 
     /// Number of images to pre-cache ahead of the active image.
@@ -45,7 +45,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            max_memory_mb: 1536, // 1.5 GB
+            max_memory_mb: 768,
             precache_ahead: 5,
             precache_behind: 1,
             max_screen_fraction: 0.90,
