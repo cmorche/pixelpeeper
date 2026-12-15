@@ -1462,26 +1462,36 @@ impl ApplicationHandler<AppEvent> for PixelPeeperApp {
                         }
                         // Trackpad 2-finger smooth scroll:
                         // - Ctrl + scroll -> zoom
-                        // - Zoomed in -> 2D pan
-                        // - Default fit -> Chromium-style 2-finger horizontal swipe
+                        // - At fit zoom & horizontal -> Chromium-style 2-finger swipe prev/next
+                        // - Vertical scroll (any zoom level) -> smooth zoom toward cursor
+                        //   (click-and-drag pans when zoomed in)
                         MouseScrollDelta::PixelDelta(pos) => {
                             if ctrl {
-                                let factor = (1.0 + (pos.y as f32) * 0.006).clamp(0.7, 1.4);
+                                let factor = (1.0 + (pos.y as f32) * 0.008).clamp(0.7, 1.4);
                                 win.view.zoom_at_cursor(factor, vp, img_sz);
                                 win.update_title(self.clipboard.len());
                                 win.window.request_redraw();
                                 did_zoom = true;
-                            } else if win.view.is_zoomed_in() {
-                                win.swipe.reset();
-                                win.view.pan_by(pos.x as f32, pos.y as f32, vp, img_sz);
-                                win.window.request_redraw();
-                            } else {
+                            } else if !win.view.is_zoomed_in()
+                                && (pos.x.abs() > pos.y.abs() * 1.4 || win.swipe.progress().abs() > 0.01)
+                            {
                                 match win.swipe.feed(pos.x, pos.y, phase) {
                                     SwipeAction::Next => swipe_step = 1,
                                     SwipeAction::Prev => swipe_step = -1,
                                     SwipeAction::None => {}
                                 }
                                 win.window.request_redraw();
+                            } else if pos.y.abs() > 0.0 {
+                                win.swipe.reset();
+                                let factor = (1.0 + (pos.y as f32) * 0.008).clamp(0.75, 1.35);
+                                win.view.zoom_at_cursor(factor, vp, img_sz);
+                                win.update_title(self.clipboard.len());
+                                win.window.request_redraw();
+                                did_zoom = true;
+                            } else if phase == winit::event::TouchPhase::Ended
+                                || phase == winit::event::TouchPhase::Cancelled
+                            {
+                                win.swipe.reset();
                             }
                         }
                     }
